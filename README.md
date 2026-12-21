@@ -4,6 +4,8 @@ A mobile-first Business English speaking coach built in the style of **Loora** �
 
 **Live app (GitHub Pages):** https://alokin-n.github.io/business-english-coach/
 
+**Инструкция по установке на iPhone/Android (RU):** [INSTALL_RU.md](INSTALL_RU.md)
+
 - **100% English UI & explanations** — every screen, feedback tip and Emma's spoken replies are in English.
 - **Works offline without any API key** — local Whisper speech recognition (`whisper-tiny.en` served from our own site, cached by the PWA for offline use), built-in conversation banks for Classic lessons, Role-plays and Articles, plus local grammar and pronunciation scoring.
 
