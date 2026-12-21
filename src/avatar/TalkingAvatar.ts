@@ -1,7 +1,17 @@
-import { computeAmplitudeEnvelope } from './visemes';
-import { buildVisemeTimeline, sampleVisemePose, type TimedViseme, type SpeechPose } from './visemes';
+import { computeAmplitudeEnvelope, buildVisemeTimeline, sampleVisemePose, VISEME_SHAPES } from './visemes';
+import type { TimedViseme, SpeechPose, VisemeId, VisemeShape } from './visemes';
 import type { FaceGeometry, MouthCalibration } from './geometry';
 import { DEFAULT_CALIBRATION } from './geometry';
+import { DEFAULT_FACE_GEOMETRY } from './defaultGeometry';
+import {
+  PLATE_POS,
+  PLATE_ATLAS_UV,
+  MOUTH_FVERT,
+  MOUTH_INDICES,
+  MOUTH_VERT_COUNT,
+  MOUTH_PLATE_KEYS,
+} from './mouthMesh';
+import type { MouthPlateKey } from './mouthMesh';
 
 export type AvatarMood = 'idle' | 'speaking' | 'listening' | 'thinking';
 
@@ -12,7 +22,17 @@ export interface SpeechDriver {
   getTime: () => number;
 }
 
-const VERT_SRC = `
+type PlateWeights = Partial<Record<MouthPlateKey, number>>;
+
+export type PoseOverride = Partial<SpeechPose & { brow?: number; blink?: number }> & {
+  plates?: PlateWeights;
+};
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+
+const BASE_VERT = `
 attribute vec2 aPos;
 varying vec2 vQuad;
 void main() {
@@ -21,7 +41,9 @@ void main() {
 }
 `;
 
-const FRAG_SRC = `
+// Base portrait + real closed-eyes blink layer + gentle rigid head motion + real-skin brow lift.
+// No procedural/painted mouth or teeth anywhere — mouth interior comes from photo plates.
+const BASE_FRAG = `
 precision highp float;
 uniform sampler2D uBase;
 uniform sampler2D uClosed;
@@ -29,16 +51,7 @@ uniform float uHasClosed;
 uniform vec2 uImgSize;
 uniform vec2 uVisSize;
 uniform vec2 uVisOff;
-uniform float uTime;
-uniform vec4 uMouthA;  // jaw, pucker, wide, smile
-uniform vec4 uExpr;    // browRaise, nod, tilt, warm
-uniform vec2 uBlink;   // eye0, eye1
-
-uniform vec2 uM0;
-uniform vec2 uMU;
-uniform vec2 uMV;
-uniform vec4 uMMeta;   // hwPx, cornerMidY, upThickPx, loThickPx
-uniform vec2 uChin;
+uniform vec2 uBlink;
 
 uniform vec4 uEye0;
 uniform vec2 uEye0Off;
@@ -46,6 +59,10 @@ uniform vec4 uEye1;
 uniform vec2 uEye1Off;
 uniform vec2 uBrowL;
 uniform vec2 uBrowR;
+uniform float uBrowHalfW;
+uniform float uBrowLift;
+uniform vec4 uHeadInvM;
+uniform vec2 uHeadInvT;
 
 varying vec2 vQuad;
 
@@ -100,151 +117,61 @@ vec4 eyeLayer(vec2 P, vec4 eye, vec2 eyeOff, float b) {
 }
 
 void main() {
-  // Pixel position in base image coordinates (y down from top)
   vec2 P0 = uVisOff + vec2(vQuad.x, 1.0 - vQuad.y) * uVisSize;
-  float hw = uMMeta.x;
+  // Inverse of head affine motion applied on screen (identical motion moves mouth mesh vertices forward)
+  vec2 Q = vec2(uHeadInvM.x * P0.x + uHeadInvM.y * P0.y, uHeadInvM.z * P0.x + uHeadInvM.w * P0.y) + uHeadInvT;
 
-  // Subtle head sway/nod/tilt in image space around neck pivot
-  vec2 headC = vec2(uM0.x, uM0.y - hw * 1.45);
-  float hr = length((P0 - headC) / vec2(hw * 3.0, hw * 4.3));
-  float headW = 1.0 - smoothstep(0.62, 1.12, hr);
-
-  float t = uTime;
-  vec2 piv = vec2(uChin.x, uChin.y + hw * 0.6);
-  float angle = sin(t * 0.33) * 0.0075 + uExpr.z * 0.024;
-  vec2 rp = P0 - piv;
-  float ca = cos(-angle);
-  float sa = sin(-angle);
-  vec2 rotP = piv + vec2(rp.x * ca - rp.y * sa, rp.x * sa + rp.y * ca);
-
-  float swayX = sin(t * 0.52) * hw * 0.022 + cos(t * 0.83 + 1.3) * hw * 0.012;
-  float swayY = sin(t * 0.74 + 0.5) * hw * 0.018 + uExpr.y * hw * 0.085;
-  vec2 Q = mix(P0, rotP + vec2(swayX, swayY), headW);
-
-  // Eyebrow micro motion (local vertical shift around brows)
-  float browHalfW = hw * 0.78;
-  vec2 dBL = (Q - uBrowL) / vec2(browHalfW, browHalfW * 0.52);
-  vec2 dBR = (Q - uBrowR) / vec2(browHalfW, browHalfW * 0.52);
+  // Soft real-skin eyebrow micro-lift (fades out above the eyes so eyelids never smear)
+  vec2 dBL = (Q - uBrowL) / vec2(uBrowHalfW, uBrowHalfW * 0.52);
+  vec2 dBR = (Q - uBrowR) / vec2(uBrowHalfW, uBrowHalfW * 0.52);
   float wBL = exp(-dot(dBL, dBL) * 1.4);
   float wBR = exp(-dot(dBR, dBR) * 1.4);
-  float browLift = -uExpr.x * hw * 0.11;
+  float browY = min(uBrowL.y, uBrowR.y);
+  float bGuard = 1.0 - smoothstep(uBrowHalfW * 0.28, uBrowHalfW * 0.60, Q.y - browY);
+  float liftY = uBrowLift * clamp(wBL + wBR, 0.0, 1.15) * bGuard;
+  vec2 sampleP = vec2(Q.x, Q.y - liftY);
 
-  // Mouth local coordinates
-  vec2 rel = Q - uM0;
-  float lx = dot(rel, uMU);
-  float ly = dot(rel, uMV);
-  float Mw = hw;
-  float jaw = clamp(uMouthA.x, 0.0, 1.0);
-  float pucker = clamp(uMouthA.y, 0.0, 1.0);
-  float wide = clamp(uMouthA.z, 0.0, 1.0);
-  float smile = clamp(uMouthA.w, 0.0, 1.0);
+  vec3 col = texture2D(uBase, pxUv(sampleP)).rgb;
 
-  float wRatio = clamp(0.80 - 0.34 * pucker + 0.14 * wide + 0.05 * smile, 0.42, 1.10);
-  float wOpen = Mw * wRatio;
-
-  // Smooth continuous horizontal warp (zero at x=0, zero far away)
-  float gx4 = pow(abs(lx) / (Mw * 1.25), 4.0);
-  float ly2 = ly / (Mw * 0.62);
-  float dispX = (lx / Mw) * (wOpen - Mw) * exp(-gx4 - ly2 * ly2);
-
-  float cornerMidY = uMMeta.y;
-  float effCornerY = cornerMidY - smile * Mw * 0.075;
-  float seamY = effCornerY * pow(lx / Mw, 2.0);
-
-  float uNorm = lx / max(wOpen, 1.0);
-  float uCl = clamp(abs(uNorm), 0.0, 1.0);
-  float shapeExp = 0.72 + 0.38 * pucker;
-  float profRaw = sqrt(max(0.0, 1.0 - uCl * uCl));
-  float profile = pow(max(profRaw, 0.0001), shapeExp) * (abs(uNorm) < 1.0 ? 1.0 : 0.0);
-
-  float openPx = jaw * Mw * 0.52;
-  float shiftU = openPx * (0.33 - 0.08 * pucker);
-  float shiftL = openPx * 0.67;
-
-  float yu = seamY - shiftU * profile;
-  float yl = seamY + shiftL * profile;
-
-  float upThickPx = uMMeta.z;
-  float loThickPx = uMMeta.w;
-
-  float dU = max(yu - ly, 0.0);
-  float fallU = 1.0 - smoothstep(upThickPx * 0.9, upThickPx + Mw * 0.30, dU);
-  float bx = abs(lx) / (wOpen + Mw * 0.45);
-  float bellX = exp(-bx * bx * bx * bx);
-  float fwdYUp = -shiftU * profile * fallU * bellX;
-
-  float dL = max(ly - yl, 0.0);
-  float fallL = 1.0 - smoothstep(loThickPx * 0.9, loThickPx + Mw * 0.44, dL);
-  float fwdYDown = shiftL * profile * fallL * bellX;
-
-  float midBlend = smoothstep(seamY - Mw * 0.04, seamY + Mw * 0.04, ly);
-  float fwdY = mix(fwdYUp, fwdYDown, midBlend);
-
-  float fwdYSmile = -smile * Mw * 0.10 * exp(-pow((abs(lx) - wOpen) / (Mw * 0.30), 2.0) - pow(ly / (Mw * 0.35), 2.0));
-  float jawDrop = jaw * Mw * 0.055 * exp(-pow(lx / (Mw * 1.15), 2.0) - pow((ly - Mw * 1.05) / (Mw * 0.85), 2.0));
-
-  float srcLx = lx - dispX;
-  float srcLy = ly - (fwdY + fwdYSmile + jawDrop);
-
-  // Mouth source position in global image pixels, plus brow lift
-  vec2 Msrc = uM0 + srcLx * uMU + srcLy * uMV;
-  float bWeight = wBL + wBR;
-  Msrc.y += browLift * clamp(bWeight, 0.0, 1.2);
-  // Also gently move brows on closed-eye blend through Msrc only (disjoint from eyes)
-
-  vec3 col = texture2D(uBase, pxUv(Msrc)).rgb;
-
-  // Oral cavity interior
-  float openH = max(yl - yu, 0.0);
-  float insideY = smoothstep(-0.8, 1.2, ly - yu) * (1.0 - smoothstep(-1.2, 0.8, ly - yl));
-  float inside = insideY * smoothstep(0.4, 2.4, openH);
-
-  float tt = clamp((ly - yu) / max(openH, 1.0), 0.0, 1.0);
-  vec3 cTop = vec3(0.245, 0.062, 0.072);
-  vec3 cBot = vec3(0.11, 0.024, 0.033);
-  vec3 cavity = mix(cTop, cBot, tt) * (0.56 + 0.44 * smoothstep(0.0, 0.22, tt));
-  float lightGrad = 0.06 * exp(-pow((uNorm + 0.3) / 0.8, 2.0));
-  cavity += vec3(1.0, 0.45, 0.45) * lightGrad * (1.0 - 0.6 * tt);
-
-  // Subtle tongue at larger openings
-  float tongueVis = clamp((jaw - 0.55) / 0.45, 0.0, 1.0) * (1.0 - 0.6 * pucker);
-  float tongueShape = smoothstep(0.62, 0.95, tt) * (1.0 - smoothstep(0.30, 0.85, abs(uNorm))) * tongueVis;
-  cavity = mix(cavity, vec3(0.42, 0.15, 0.17), tongueShape * 0.6);
-
-  // Upper teeth arch
-  float arch = max(0.0, 1.0 - 0.85 * uNorm * uNorm);
-  float xInLip = srcLx;
-  float toothPitch = Mw * 0.285;
-  float cellFrac = abs(fract(xInLip / toothPitch + 0.5) - 0.5) * 2.0;
-  float roundLift = Mw * 0.011 * smoothstep(0.45, 1.0, cellFrac);
-  float gapDark = 1.0 - 0.11 * exp(-pow(cellFrac / 0.085, 2.0));
-
-  float toothDepthPx = Mw * 0.112 * (1.0 - 0.32 * pucker);
-  float toothBottomY = yu + toothDepthPx * arch - roundLift;
-  float wMask = 1.0 - smoothstep(0.40, 0.78, abs(uNorm));
-  float tMask = smoothstep(-0.2, 1.6, ly - yu)
-              * (1.0 - smoothstep(toothBottomY - 1.6, toothBottomY + 0.9, ly))
-              * wMask * clamp(jaw * 4.0 - 0.12, 0.0, 1.0) * smoothstep(2.5, 6.5, openH);
-  float rt = clamp((ly - yu) / max(toothDepthPx * arch, 1.0), 0.0, 1.0);
-  float shade = 0.46 + 0.52 * smoothstep(0.0, 0.62, rt);
-  vec3 tCol = vec3(0.86, 0.83, 0.79) * (shade * gapDark);
-  cavity = mix(cavity, tCol, tMask);
-  float underT = exp(-pow(max(ly - toothBottomY, 0.0) / 2.5, 2.0)) * wMask * (1.0 - tMask) * clamp(jaw * 3.0, 0.0, 1.0);
-  cavity *= (1.0 - 0.30 * underT);
-
-  // Subtle warm inner lower lip rim
-  float rimL = exp(-pow(max(yl - ly, 0.0) / 2.0, 2.0)) * (1.0 - smoothstep(0.3, 0.8, abs(uNorm)));
-  cavity = mix(cavity, vec3(0.50, 0.24, 0.24), rimL * 0.18 * smoothstep(0.5, 3.0, openH));
-
-  col = mix(col, cavity, inside);
-
-  // Eyelids (eyes disjoint from mouth area, evaluated at Q)
   vec4 e0 = eyeLayer(Q, uEye0, uEye0Off, uBlink.x);
   if (e0.a > 0.0) col = mix(col, e0.rgb, clamp(e0.a, 0.0, 1.0));
   vec4 e1 = eyeLayer(Q, uEye1, uEye1Off, uBlink.y);
   if (e1.a > 0.0) col = mix(col, e1.rgb, clamp(e1.a, 0.0, 1.0));
 
   gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+// Multi-pass real-photo mouth plate mesh shader (sim_multi math on GPU).
+const MOUTH_VERT = `
+precision highp float;
+attribute vec2 aPos;
+attribute vec2 aUv;
+attribute float aVert;
+uniform vec4 uHeadFwdM;
+uniform vec2 uHeadFwdT;
+uniform vec2 uVisOff;
+uniform vec2 uVisSize;
+varying vec2 vUv;
+varying float vAlpha;
+void main() {
+  vec2 hp = vec2(uHeadFwdM.x * aPos.x + uHeadFwdM.y * aPos.y, uHeadFwdM.z * aPos.x + uHeadFwdM.w * aPos.y) + uHeadFwdT;
+  float cx = ((hp.x - uVisOff.x) / uVisSize.x) * 2.0 - 1.0;
+  float cy = 1.0 - ((hp.y - uVisOff.y) / uVisSize.y) * 2.0;
+  vUv = aUv;
+  vAlpha = aVert;
+  gl_Position = vec4(cx, cy, 0.0, 1.0);
+}
+`;
+
+const MOUTH_FRAG = `
+precision highp float;
+uniform sampler2D uAtlas;
+uniform float uAlphaMul;
+varying vec2 vUv;
+varying float vAlpha;
+void main() {
+  gl_FragColor = vec4(texture2D(uAtlas, vUv).rgb, clamp(vAlpha * uAlphaMul, 0.0, 1.0));
 }
 `;
 
@@ -260,34 +187,242 @@ function compileShader(gl: WebGLRenderingContext, type: number, src: string): We
   return sh;
 }
 
+function createProgram(
+  gl: WebGLRenderingContext,
+  vsSrc: string,
+  fsSrc: string,
+  attribs: [string, number][],
+): { prog: WebGLProgram; uniforms: Record<string, WebGLUniformLocation | null> } {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram()!;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  for (const [name, idx] of attribs) {
+    gl.bindAttribLocation(prog, idx, name);
+  }
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error('Program link error: ' + gl.getProgramInfoLog(prog));
+  }
+  const uniforms: Record<string, WebGLUniformLocation | null> = {};
+  const count = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS) as number;
+  for (let i = 0; i < count; i++) {
+    const info = gl.getActiveUniform(prog, i);
+    if (info) uniforms[info.name] = gl.getUniformLocation(prog, info.name);
+  }
+  return { prog, uniforms };
+}
+
 function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Не удалось загрузить портрет аватара: ' + url));
+    img.onerror = () => reject(new Error('Failed to load avatar portrait: ' + url));
     img.src = url;
   });
+}
+
+// ---------------------------------------------------------------------------
+// Real-photo mouth plate weights
+// Order: ['rest', 'mbp', 'ih', 'eh', 'aa', 'iy', 'oh', 'uw', 'ff', 'th', 'smile']
+// ---------------------------------------------------------------------------
+
+const NP = MOUTH_PLATE_KEYS.length; // 11
+const IDX_OF: Record<string, number> = {};
+MOUTH_PLATE_KEYS.forEach((k, i) => {
+  IDX_OF[k] = i;
+});
+const I_REST = IDX_OF.rest;
+
+const PT_TABLE: Record<VisemeId, PlateWeights> = {
+  sil: { rest: 1 },
+  PP: { mbp: 1 },
+  aa: { aa: 1 },
+  ae: { eh: 0.42, aa: 0.58 },
+  eh: { eh: 1 },
+  ih: { ih: 1 },
+  iy: { iy: 1 },
+  oh: { oh: 1 },
+  ow: { oh: 0.3, uw: 0.7 },
+  uw: { uw: 1 },
+  uh: { ih: 0.5, eh: 0.5 },
+  er: { uw: 0.35, ih: 0.65 },
+  FF: { ff: 1 },
+  TH: { th: 1 },
+  DD: { ih: 0.8, ff: 0.2 },
+  SS: { ih: 0.65, ff: 0.35 },
+  RR: { uw: 0.4, eh: 0.6 },
+};
+
+const PT_VEC: Record<VisemeId, Float32Array> = {} as Record<VisemeId, Float32Array>;
+(Object.keys(PT_TABLE) as VisemeId[]).forEach((k) => {
+  const v = new Float32Array(NP);
+  const obj = PT_TABLE[k];
+  for (const pk of Object.keys(obj) as MouthPlateKey[]) {
+    const w = obj[pk];
+    if (typeof w === 'number' && w > 0) v[IDX_OF[pk]] = w;
+  }
+  PT_VEC[k] = v;
+});
+
+const VISEME_IDS: VisemeId[] = [
+  'sil', 'aa', 'ae', 'eh', 'ih', 'iy', 'oh', 'ow', 'uw', 'uh', 'er', 'PP', 'FF', 'TH', 'DD', 'SS', 'RR',
+];
+
+function visemeIdOfShape(s: VisemeShape): VisemeId {
+  for (let i = 0; i < VISEME_IDS.length; i++) {
+    const id = VISEME_IDS[i];
+    if (VISEME_SHAPES[id] === s) return id;
+  }
+  return 'uh';
+}
+
+/** Nominal jaw openness per photo plate — keeps cur.jaw consistent with what is drawn. */
+const JAW_BY_PLATE = [0.0, 0.01, 0.28, 0.46, 0.92, 0.24, 0.52, 0.2, 0.18, 0.2, 0.12];
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function lerpInto(out: Float32Array, a: Float32Array, b: Float32Array, t: number): void {
+  for (let i = 0; i < out.length; i++) out[i] = a[i] + (b[i] - a[i]) * t;
+}
+
+function mixPlain(a: Record<string, number>, b: Record<string, number>, t: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const k of Object.keys(a)) out[k] = (out[k] || 0) + (1 - t) * a[k];
+  for (const k of Object.keys(b)) out[k] = (out[k] || 0) + t * b[k];
+  return out;
+}
+
+/**
+ * Piecewise-linear mapping from SpeechPose (jaw, pucker, wide, smile) to verified
+ * adjacent photo-plate segments only — never blends distant interiors like aa+iy.
+ */
+function weightsFromPose(jaw: number, pucker: number, wide: number, smile: number): Float32Array {
+  jaw = clamp01(jaw);
+  const pk = clamp01(pucker);
+  const wd = clamp01(wide);
+  const sm = clamp01(smile);
+
+  const pkMix = clamp01((pk - 0.08) / 0.52);
+  const wideMix = clamp01((wd - 0.5) / 0.3);
+
+  // Non-puckered curve: rest(0) -> ih(0.28) -> eh(0.46) -> aa(0.92)
+  const jawA = jaw * (1.0 - 0.5 * wideMix);
+  const wa: Record<string, number> = {};
+  if (jawA <= 0.28) {
+    const t = jawA / 0.28;
+    wa.rest = 1 - t;
+    wa.ih = t;
+  } else if (jawA <= 0.46) {
+    const t = (jawA - 0.28) / 0.18;
+    wa.ih = 1 - t;
+    wa.eh = t;
+  } else {
+    const t = Math.min(1, (jawA - 0.46) / 0.46);
+    wa.eh = 1 - t;
+    wa.aa = t;
+  }
+
+  // Rounded curve: rest(0) -> uw(0.20) -> oh(0.52)
+  const wb: Record<string, number> = {};
+  const jB = Math.min(jaw, 0.52);
+  if (jB <= 0.2) {
+    const t = jB / 0.2;
+    wb.rest = 1 - t;
+    wb.uw = t;
+  } else {
+    const t = (jB - 0.2) / 0.32;
+    wb.uw = 1 - t;
+    wb.oh = t;
+  }
+
+  const w: Record<string, number> = {};
+  for (const k of Object.keys(wa)) w[k] = (w[k] || 0) + wa[k] * (1 - pkMix);
+  for (const k of Object.keys(wb)) w[k] = (w[k] || 0) + wb[k] * pkMix;
+
+  const iyMix = wideMix * clamp01((0.58 - jaw) / 0.24) * (1 - pkMix) * 0.85;
+  if (iyMix > 0) {
+    for (const k of Object.keys(w)) w[k] *= 1 - iyMix;
+    w.iy = (w.iy || 0) + iyMix;
+  }
+
+  const sMix = clamp01((sm - 0.3) / 0.7) * Math.max(0, 1 - 2.2 * pk) * Math.max(0, 1 - jaw / 0.45) * 0.65;
+  if (sMix > 0) {
+    for (const k of Object.keys(w)) w[k] *= 1 - sMix;
+    w.smile = (w.smile || 0) + sMix;
+  }
+
+  let sum = 0;
+  for (const k of Object.keys(w)) sum += w[k];
+  const out = new Float32Array(NP);
+  if (sum > 0) {
+    for (const k of Object.keys(w)) {
+      const idx = IDX_OF[k];
+      if (idx !== undefined) out[idx] = w[k] / sum;
+    }
+  } else {
+    out[I_REST] = 1;
+  }
+  return out;
 }
 
 export class TalkingAvatar {
   private canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
-  private program: WebGLProgram | null = null;
-  private uniforms: Record<string, WebGLUniformLocation | null> = {};
+  private baseProg: WebGLProgram | null = null;
+  private mouthProg: WebGLProgram | null = null;
+  private bUniforms: Record<string, WebGLUniformLocation | null> = {};
+  private mUniforms: Record<string, WebGLUniformLocation | null> = {};
   private texBase: WebGLTexture | null = null;
   private texClosed: WebGLTexture | null = null;
+  private texAtlas: WebGLTexture | null = null;
+  private quadBuf: WebGLBuffer | null = null;
+  private posBuf: WebGLBuffer | null = null;
+  private uvBufs: WebGLBuffer[] = [];
+  private vertBuf: WebGLBuffer | null = null;
+  private idxBuf: WebGLBuffer | null = null;
+  private posArr = new Float32Array(MOUTH_VERT_COUNT * 2);
+
   private geometry: FaceGeometry;
   private hasClosed: boolean;
+  private defaultGeomLike: boolean;
+  private platesReady = false;
+  private uUsePlates = false;
   private cal: MouthCalibration = { ...DEFAULT_CALIBRATION };
   private mood: AvatarMood = 'idle';
-  private rafId = 0;
-  private startClock = performance.now();
-  private destroyed = false;
   private ready = false;
+  private destroyed = false;
+  private rafId = 0;
+  private videoFraming = false;
+  private startClock = performance.now();
+  private lastFrameSec = -1;
+
+  readonly cur = {
+    jaw: 0,
+    pucker: 0.03,
+    wide: 0.06,
+    smile: 0.12,
+    brow: 0.06,
+    nod: 0,
+    tilt: 0,
+  };
+
+  private wCur = new Float32Array(NP).map((_, i) => (i === I_REST ? 1 : 0));
+  private wTarget = new Float32Array(NP);
+  private moodSmile = 0.16;
+  private moodBrow = 0.08;
+  private moodTilt = 0;
 
   // Speech state
   private timeline: TimedViseme[] = [];
+  private kTimes: number[] = [];
+  private kWeights: Float32Array[] = [];
   private speechDur = 0;
   private envValues: Float32Array | null = null;
   private envFps = 60;
@@ -298,30 +433,32 @@ export class TalkingAvatar {
   private synthBoundaryRatio = 0;
   private synthRate = 1;
   private synthTextLen = 1;
-
-  // Smoothed current params
-  private cur = { jaw: 0, pucker: 0.02, wide: 0.06, smile: 0.14, brow: 0.04, nod: 0, tilt: 0 };
-  private moodTarget = { smile: 0.15, brow: 0.05, tilt: 0 };
-
-  // Blinks
-  private nextBlinkAt = 1.4;
-  private blinkEvents: { t0: number }[] = [];
-  private blinkManual: number | null = null;
-
-  // Pose override for testing/calibration
-  private overridePose: Partial<SpeechPose & { brow?: number }> | null = null;
-
-  // Nod impulse
   private nodImpulses: number[] = [];
+  private overridePose: PoseOverride | null = null;
+
+  // Blink state
+  private blinkManual: number | null = null;
+  private nextBlinkAt = 1.6 + Math.random() * 2.0;
+  private blinkEvents: { t0: number }[] = [];
 
   constructor(canvas: HTMLCanvasElement, geometry: FaceGeometry) {
     this.canvas = canvas;
     this.geometry = geometry;
     this.hasClosed = true;
+    this.defaultGeomLike = this.isDefaultGeometry(geometry);
   }
 
   get isReady() {
     return this.ready;
+  }
+
+  private isDefaultGeometry(g: FaceGeometry): boolean {
+    return (
+      Math.abs(g.mouth.mx - DEFAULT_FACE_GEOMETRY.mouth.mx) < 3 &&
+      Math.abs(g.mouth.my - DEFAULT_FACE_GEOMETRY.mouth.my) < 3 &&
+      Math.abs(g.mouth.hwPx - DEFAULT_FACE_GEOMETRY.mouth.hwPx) < 4 &&
+      Math.abs((g.mouth.my / Math.max(1, g.height)) - (DEFAULT_FACE_GEOMETRY.mouth.my / 1600)) < 0.01
+    );
   }
 
   async init(baseUrl: string, closedUrl?: string): Promise<void> {
@@ -330,48 +467,96 @@ export class TalkingAvatar {
       antialias: true,
       depth: false,
       stencil: false,
-      preserveDrawingBuffer: false,
+      preserveDrawingBuffer: true,
       powerPreference: 'low-power',
     });
-    if (!gl) throw new Error('WebGL недоступен в этом браузере');
+    if (!gl) throw new Error('WebGL is not available in this browser');
     this.gl = gl;
 
-    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
-    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error('Program link error: ' + gl.getProgramInfoLog(prog));
-    }
-    this.program = prog;
-    gl.useProgram(prog);
+    const b = createProgram(gl, BASE_VERT, BASE_FRAG, [['aPos', 0]]);
+    this.baseProg = b.prog;
+    this.bUniforms = b.uniforms;
 
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const m = createProgram(gl, MOUTH_VERT, MOUTH_FRAG, [
+      ['aPos', 0],
+      ['aUv', 1],
+      ['aVert', 2],
+    ]);
+    this.mouthProg = m.prog;
+    this.mUniforms = m.uniforms;
+
+    this.quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
       gl.STATIC_DRAW,
     );
-    const loc = gl.getAttribLocation(prog, 'aPos');
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
-    const names = [
-      'uBase', 'uClosed', 'uHasClosed', 'uImgSize', 'uVisSize', 'uVisOff', 'uTime',
-      'uMouthA', 'uExpr', 'uBlink', 'uM0', 'uMU', 'uMV', 'uMMeta', 'uChin',
-      'uEye0', 'uEye0Off', 'uEye1', 'uEye1Off', 'uBrowL', 'uBrowR',
-    ];
-    for (const n of names) this.uniforms[n] = gl.getUniformLocation(prog, n);
+    this.posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this.posArr.byteLength, gl.DYNAMIC_DRAW);
+
+    this.vertBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vertBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, MOUTH_FVERT, gl.STATIC_DRAW);
+
+    this.idxBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.idxBuf);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, MOUTH_INDICES, gl.STATIC_DRAW);
+
+    this.uvBufs = [];
+    for (let k = 0; k < NP; k++) {
+      const b2 = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, b2);
+      gl.bufferData(gl.ARRAY_BUFFER, PLATE_ATLAS_UV[k], gl.STATIC_DRAW);
+      this.uvBufs.push(b2);
+    }
 
     this.texBase = this.createTexture();
     this.texClosed = this.createTexture();
+    this.texAtlas = this.createTexture();
 
     await this.setImages(baseUrl, closedUrl);
+
+    // Load real-photo mouth atlas once for the default avatar.
+    try {
+      const atlasUrl = this.resolveAtlasUrl(baseUrl);
+      const atlasImg = await loadImage(atlasUrl);
+      gl.bindTexture(gl.TEXTURE_2D, this.texAtlas);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasImg);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      this.platesReady = true;
+      this.updatePlatesFlag();
+    } catch (e) {
+      console.warn('Mouth photo atlas unavailable, using base portrait:', e);
+      this.platesReady = false;
+    }
+
     this.ready = true;
+    this.lastFrameSec = -1;
+    this.renderFrame();
     this.loop();
+  }
+
+  private resolveAtlasUrl(baseUrl: string): string {
+    const idx = baseUrl.lastIndexOf('/avatar/');
+    if (idx >= 0) return baseUrl.slice(0, idx) + '/avatar/mouth-atlas.jpg';
+    const clean = baseUrl.split('?')[0];
+    const slash = clean.lastIndexOf('/');
+    if (slash > 0 && !clean.startsWith('blob:') && !clean.startsWith('data:')) {
+      return clean.slice(0, slash + 1) + 'mouth-atlas.jpg';
+    }
+    const baseEnv = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+    return `${baseEnv}avatar/mouth-atlas.jpg`;
+  }
+
+  private updatePlatesFlag() {
+    this.uUsePlates = this.platesReady && this.defaultGeomLike && this.hasClosed && !!this.texAtlas;
   }
 
   private createTexture(): WebGLTexture {
@@ -407,6 +592,7 @@ export class TalkingAvatar {
       width: baseImg.naturalWidth || baseImg.width,
       height: baseImg.naturalHeight || baseImg.height,
     };
+    this.updatePlatesFlag();
   }
 
   async setCustomAvatar(
@@ -414,26 +600,29 @@ export class TalkingAvatar {
     geometry: FaceGeometry,
   ): Promise<void> {
     this.hasClosed = false;
+    this.defaultGeomLike = false;
     this.geometry = geometry;
-    let url: string;
-    if (imageSource instanceof Blob) {
-      url = URL.createObjectURL(imageSource);
-    } else {
-      url = imageSource.src;
+    this.stopSpeech();
+    this.setMood('idle');
+    const url = imageSource instanceof Blob ? URL.createObjectURL(imageSource) : imageSource.src;
+    try {
+      await this.setImages(url);
+    } finally {
+      if (imageSource instanceof Blob) URL.revokeObjectURL(url);
+      this.updatePlatesFlag();
     }
-    await this.setImages(url);
   }
 
   setGeometry(geometry: FaceGeometry, hasClosed: boolean) {
     this.geometry = geometry;
     this.hasClosed = hasClosed;
+    this.defaultGeomLike = hasClosed && this.isDefaultGeometry(geometry);
+    this.updatePlatesFlag();
   }
 
   setCalibration(cal: MouthCalibration) {
     this.cal = { ...cal };
   }
-
-  private videoFraming = false;
 
   setVideoFraming(v: boolean) {
     this.videoFraming = v;
@@ -445,15 +634,17 @@ export class TalkingAvatar {
 
   startSpeech(driver: SpeechDriver, text: string) {
     this.mood = 'speaking';
-    this.speechDur = Math.max(0.1, driver.duration);
-    this.timeline = buildVisemeTimeline(text, this.speechDur, driver.envelope && driver.envFps ? {
-      values: driver.envelope,
-      fps: driver.envFps,
-    } : undefined);
+    this.speechDur = Math.max(0.1, driver.duration || 0.1);
+    this.timeline = buildVisemeTimeline(
+      text || '',
+      this.speechDur,
+      driver.envelope && driver.envFps ? { values: driver.envelope, fps: driver.envFps } : undefined,
+    );
     this.envValues = driver.envelope || null;
     this.envFps = driver.envFps || 60;
     this.getTimeFn = driver.getTime;
     this.isSynthFallback = false;
+    this.buildSpeechKnots();
   }
 
   startSynthSpeech(text: string, estimatedSeconds: number, rate = 1) {
@@ -468,6 +659,7 @@ export class TalkingAvatar {
     this.synthBoundaryRatio = 0;
     this.synthRate = rate;
     this.synthTextLen = Math.max(1, text.length);
+    this.buildSpeechKnots();
   }
 
   onSynthBoundary(charIndex: number, charLength = 4) {
@@ -485,24 +677,23 @@ export class TalkingAvatar {
 
   triggerNod() {
     const now = (performance.now() - this.startClock) / 1000;
-    this.nodImpulses.push(now, now + 0.28);
+    this.nodImpulses.push(now, now + 0.26);
   }
 
   /** Debug/testing helper: override mouth pose or null to release. */
-  setPoseOverride(p: Partial<SpeechPose & { brow?: number; blink?: number }> | null) {
+  setPoseOverride(p: PoseOverride | null) {
     this.overridePose = p;
     if (p) {
-      this.cur.jaw = p.jaw ?? this.cur.jaw;
-      this.cur.pucker = p.pucker ?? this.cur.pucker;
-      this.cur.wide = p.wide ?? this.cur.wide;
-      this.cur.smile = p.smile ?? this.cur.smile;
+      if (!p.plates) {
+        if (p.jaw !== undefined) this.cur.jaw = p.jaw;
+        if (p.pucker !== undefined) this.cur.pucker = p.pucker;
+        if (p.wide !== undefined) this.cur.wide = p.wide;
+        if (p.smile !== undefined) this.cur.smile = p.smile;
+      }
       if (p.brow !== undefined) this.cur.brow = p.brow;
     }
-    if (p && typeof p.blink === 'number') {
-      this.blinkManual = p.blink;
-    } else if (!p) {
-      this.blinkManual = null;
-    }
+    // Always clear blinkManual when p is null OR does not supply numeric blink.
+    this.blinkManual = p && typeof p.blink === 'number' ? p.blink : null;
   }
 
   computeEnvelopeFromChannel(samples: Float32Array, sampleRate: number) {
@@ -510,7 +701,7 @@ export class TalkingAvatar {
   }
 
   private sampleEnvelope(t: number): number {
-    if (!this.envValues || this.envValues.length === 0) return 0.75 + 0.25 * Math.sin(t * 22);
+    if (!this.envValues || this.envValues.length === 0) return 0.7 + 0.3 * Math.sin(t * 17);
     const f = t * this.envFps;
     const i0 = Math.floor(f);
     const frac = f - i0;
@@ -519,31 +710,132 @@ export class TalkingAvatar {
     return a + (b - a) * frac;
   }
 
+  private buildSpeechKnots() {
+    const tl = this.timeline;
+    const n = tl.length;
+    const tgts: Float32Array[] = new Array(Math.max(1, n));
+    let prevReal: Float32Array = PT_VEC.sil;
+    for (let i = 0; i < n; i++) {
+      const it = tl[i];
+      const name = visemeIdOfShape(it.shape);
+      const d = it.dur;
+      if (name === 'sil') {
+        if (d >= 0.15) {
+          tgts[i] = PT_VEC.sil;
+        } else {
+          // Micro pause between words: relaxed partial jaw dip, not a hard lip slap.
+          const l = prevReal;
+          let r: Float32Array = PT_VEC.sil;
+          for (let j = i + 1; j < n; j++) {
+            const nm = visemeIdOfShape(tl[j].shape);
+            if (nm !== 'sil' || tl[j].dur >= 0.15) {
+              r = PT_VEC[nm] || PT_VEC.uh;
+              break;
+            }
+          }
+          const lObj: Record<string, number> = {};
+          const rObj: Record<string, number> = {};
+          for (let k = 0; k < NP; k++) {
+            if (l[k] > 1e-4) lObj[MOUTH_PLATE_KEYS[k]] = l[k];
+            if (r[k] > 1e-4) rObj[MOUTH_PLATE_KEYS[k]] = r[k];
+          }
+          const baseMix = mixPlain(lObj, rObj, 0.5);
+          const mixed = mixPlain(baseMix, { ih: 0.5, eh: 0.5 }, 0.35);
+          const arr = new Float32Array(NP);
+          for (const mk of Object.keys(mixed) as MouthPlateKey[]) arr[IDX_OF[mk]] = mixed[mk];
+          tgts[i] = arr;
+        }
+      } else {
+        tgts[i] = PT_VEC[name] || PT_VEC.uh;
+        prevReal = tgts[i];
+      }
+    }
+
+    const raw: { t: number; w: Float32Array }[] = [];
+    if (n > 0) {
+      raw.push({ t: Math.max(-0.2, tl[0].time - 0.12), w: PT_VEC.sil });
+      for (let i = 0; i < n; i++) {
+        const t0 = tl[i].time;
+        const d = Math.max(0.01, tl[i].dur);
+        const nameI = visemeIdOfShape(tl[i].shape);
+        const aFrac = nameI === 'PP' ? 0.12 : 0.18;
+        const bFrac = nameI === 'PP' ? 0.72 : 0.64;
+        raw.push({ t: t0 + aFrac * d, w: tgts[i] });
+        raw.push({ t: t0 + bFrac * d, w: tgts[i] });
+      }
+      const endT = Math.max(tl[n - 1].time + tl[n - 1].dur, this.speechDur - 0.02);
+      raw.push({ t: endT + 0.08, w: PT_VEC.sil });
+    }
+    raw.sort((a, b) => a.t - b.t);
+    this.kTimes = [];
+    this.kWeights = [];
+    let prevT = -Infinity;
+    for (const item of raw) {
+      const t = item.t > prevT + 0.005 ? item.t : prevT + 0.005;
+      prevT = t;
+      this.kTimes.push(t);
+      this.kWeights.push(item.w);
+    }
+  }
+
+  /** Samples smooth target plate weights (with plateau holds at each viseme peak) at time t. */
+  private sampleSpeechWeights(t: number, out: Float32Array): void {
+    out.fill(0);
+    const kt = this.kTimes;
+    const kw = this.kWeights;
+    if (kt.length === 0) {
+      out[I_REST] = 1;
+      return;
+    }
+    if (t <= kt[0]) {
+      out.set(kw[0]);
+      return;
+    }
+    const last = kt.length - 1;
+    if (t >= kt[last]) {
+      out.set(kw[last]);
+      return;
+    }
+    let lo = 0;
+    let hi = last;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (kt[mid] <= t) lo = mid;
+      else hi = mid;
+    }
+    const span = Math.max(1e-4, kt[lo + 1] - kt[lo]);
+    const u = clamp01((t - kt[lo]) / span);
+    const s = u * u * (3 - 2 * u);
+    lerpInto(out, kw[lo], kw[lo + 1], s);
+  }
+
   private sampleBlink(nowSec: number): [number, number] {
     if (this.blinkManual !== null) return [this.blinkManual, this.blinkManual];
     if (nowSec >= this.nextBlinkAt) {
       this.blinkEvents.push({ t0: nowSec });
-      if (Math.random() < 0.16) this.blinkEvents.push({ t0: nowSec + 0.22 });
-      this.nextBlinkAt = nowSec + 2.2 + Math.random() * 3.4;
+      if (Math.random() < 0.15) this.blinkEvents.push({ t0: nowSec + 0.24 });
+      this.nextBlinkAt = nowSec + 2.0 + Math.random() * 3.4;
     }
     let b = 0;
-    this.blinkEvents = this.blinkEvents.filter((ev) => nowSec - ev.t0 < 0.45);
+    this.blinkEvents = this.blinkEvents.filter((ev) => nowSec - ev.t0 < 0.4);
     for (const ev of this.blinkEvents) {
       const dt = nowSec - ev.t0;
       if (dt < 0) continue;
       let v = 0;
       if (dt < 0.055) v = dt / 0.055;
       else if (dt < 0.09) v = 1;
-      else if (dt < 0.2) v = 1 - (dt - 0.09) / 0.11;
+      else if (dt < 0.19) v = 1 - (dt - 0.09) / 0.1;
       b = Math.max(b, v);
     }
-    return [b, Math.min(1, b * 0.97 + 0.03 * b)];
+    return [b, b];
   }
 
   private resizeIfNeeded() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(2, Math.round(this.canvas.clientWidth * dpr));
-    const h = Math.max(2, Math.round(this.canvas.clientHeight * dpr));
+    const cw = this.canvas.clientWidth || this.canvas.width || 390;
+    const ch = this.canvas.clientHeight || this.canvas.height || 520;
+    const w = Math.max(2, Math.round(cw * dpr));
+    const h = Math.max(2, Math.round(ch * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -560,177 +852,415 @@ export class TalkingAvatar {
   /** Renders one frame — also called directly by tests for deterministic frames. */
   renderFrame() {
     const gl = this.gl;
-    if (!gl || !this.program) return;
+    if (!gl || !this.baseProg) return;
+
     const nowSec = (performance.now() - this.startClock) / 1000;
+    let dt = this.lastFrameSec >= 0 ? nowSec - this.lastFrameSec : 1 / 60;
+    if (!(dt > 0)) dt = 1 / 60;
+    dt = Math.min(0.12, dt);
+    this.lastFrameSec = nowSec;
+
     const { w, h } = this.resizeIfNeeded();
     gl.viewport(0, 0, w, h);
 
     const g = this.geometry;
     const cal = this.cal;
+    const motionScale = Math.max(0, cal.motion);
     const hwM = g.mouth.hwPx * cal.scale;
-    const mCx = g.mouth.mx;
-    const mCy = g.mouth.my + cal.offsetY;
 
-    // Determine speech parameters
+    // ---- Mood targets & speech state ----
     let jaw = 0;
     let pucker = 0.03;
     let wide = 0.06;
-    let smile = this.moodTarget.smile;
-    let brow = this.moodTarget.brow;
+    let smile = 0.12;
+    let brow = 0.05;
+    let moodTiltTarget = 0;
 
     if (this.mood === 'listening') {
-      this.moodTarget.smile = 0.26 + Math.sin(nowSec * 0.9) * 0.05;
-      this.moodTarget.brow = 0.10 + Math.max(0, Math.sin(nowSec * 0.43)) * 0.1;
-      this.moodTarget.tilt = Math.sin(nowSec * 0.35) * 0.4;
+      this.moodSmile = 0.34 + Math.sin(nowSec * 0.9) * 0.05;
+      this.moodBrow = 0.12 + Math.max(0, Math.sin(nowSec * 0.43)) * 0.12;
+      moodTiltTarget = 0.8 + Math.sin(nowSec * 0.35) * 0.6;
     } else if (this.mood === 'thinking') {
-      this.moodTarget.smile = 0.03;
-      this.moodTarget.brow = -0.12 + Math.sin(nowSec * 1.1) * 0.04;
-      this.moodTarget.tilt = 0.35 + Math.sin(nowSec * 0.7) * 0.1;
+      this.moodSmile = 0.04;
+      this.moodBrow = -0.08 + Math.sin(nowSec * 1.1) * 0.05;
+      moodTiltTarget = 0.9 + Math.sin(nowSec * 0.7) * 0.3;
     } else if (this.mood !== 'speaking') {
-      this.moodTarget.smile = 0.18 + Math.sin(nowSec * 0.6) * 0.03;
-      this.moodTarget.brow = 0.05;
-      this.moodTarget.tilt = 0;
+      this.moodSmile = 0.18 + Math.sin(nowSec * 0.6) * 0.04;
+      this.moodBrow = 0.06 + Math.sin(nowSec * 0.53) * 0.04;
+      moodTiltTarget = Math.sin(nowSec * 0.27) * 0.35;
     }
 
+    let speakingActive = false;
+    let speechJawTarget = 0;
     if (this.mood === 'speaking') {
+      speakingActive = true;
       let t = 0;
-      let dur = this.speechDur;
+      let dur = this.speechDur || 2.5;
+      let envVal = 0.8;
       if (this.getTimeFn) {
-        t = this.getTimeFn();
-        const envVal = this.sampleEnvelope(Math.max(0, Math.min(dur, t)));
-        const pose = sampleVisemePose(this.timeline, t, dur, envVal);
-        jaw = pose.jaw;
-        pucker = pose.pucker;
-        wide = pose.wide;
-        smile = 0.12 + pose.smile;
-        // Occasional eyebrow emphasis on speech beats
-        brow = 0.06 + 0.14 * Math.pow(Math.max(0, Math.sin(t * 2.7)), 3) * Math.min(1, envVal * 1.4);
+        t = Math.max(0, Math.min(dur, this.getTimeFn()));
+        envVal = this.sampleEnvelope(t);
       } else if (this.isSynthFallback) {
-        // For browser speechSynthesis: anchor cursor at last boundary and advance gently
         const elapsed = (performance.now() - this.synthStart) / 1000;
-        const sinceBoundary = (performance.now() - this.synthStart) / 1000 - this.synthBoundaryTime;
-        const rateEstimate = this.synthTextLen / dur;
-        const estimatedRatio = this.synthBoundaryRatio + (sinceBoundary * rateEstimate * 0.7) / this.synthTextLen;
-        const ratio = Math.min(0.995, Math.max(sinceBoundary > 1.2 ? elapsed / dur : this.synthBoundaryRatio, estimatedRatio));
+        const sinceBoundary = elapsed - this.synthBoundaryTime;
+        const rateEstimate = (this.synthTextLen / Math.max(0.4, dur)) * (this.synthRate || 1);
+        const estimatedRatio =
+          this.synthBoundaryRatio + (sinceBoundary * rateEstimate * 0.7) / this.synthTextLen;
+        const ratio = Math.min(
+          0.995,
+          Math.max(sinceBoundary > 1.2 ? elapsed / dur : this.synthBoundaryRatio, estimatedRatio),
+        );
         t = ratio * dur;
-        const speechEnergy = 0.55 + 0.45 * Math.abs(Math.sin(t * 11.5) * Math.cos(t * 5.3));
-        const pose = sampleVisemePose(this.timeline, t, dur, speechEnergy);
-        jaw = pose.jaw;
+        envVal = 0.55 + 0.45 * Math.abs(Math.sin(t * 11.5) * Math.cos(t * 5.3));
+      } else {
+        t = (nowSec % dur);
+        envVal = 0.65 + 0.35 * Math.sin(nowSec * 9);
+      }
+
+      if (this.timeline.length > 0 && this.kTimes.length > 0) {
+        this.sampleSpeechWeights(t, this.wTarget);
+        // Curated pose values from current speech position for cur.pucker/wide/smile continuity
+        const pose = sampleVisemePose(this.timeline, t, dur, envVal);
         pucker = pose.pucker;
         wide = pose.wide;
-        smile = 0.12 + pose.smile;
-        brow = 0.07 + 0.1 * Math.max(0, Math.sin(t * 2.3));
-        void elapsed;
+        smile = 0.08 + pose.smile * 0.7;
+        brow = 0.08 + 0.24 * Math.pow(Math.max(0, Math.sin(t * 2.9)), 4) * Math.min(1, envVal * 1.3);
+      } else {
+        // Generic speaking mood without a timeline: gentle organic mix of verified vowels.
+        const keys: VisemeId[] = ['ih', 'eh', 'DD', 'uh', 'iy', 'eh', 'SS', 'ih', 'oh'];
+        const step = Math.floor(nowSec * 6.5);
+        const frac = nowSec * 6.5 - step;
+        const a = PT_VEC[keys[((step % keys.length) + keys.length) % keys.length]];
+        const b = PT_VEC[keys[(((step + 1) % keys.length) + keys.length) % keys.length]];
+        const ss = frac * frac * (3 - 2 * frac);
+        lerpInto(this.wTarget, a, b, ss);
+        const gate = 0.5 + 0.5 * Math.max(0, Math.sin(nowSec * 2.1));
+        for (let k = 0; k < NP; k++) this.wTarget[k] *= gate;
+        this.wTarget[I_REST] += 1 - gate;
+        pucker = 0.08 + 0.06 * Math.sin(nowSec * 5);
+        wide = 0.25 + 0.1 * Math.sin(nowSec * 4.3);
+        brow = 0.1 + 0.12 * Math.sin(nowSec * 2.2);
       }
     }
 
+    // Compute override target weights if active
+    let overrideWeights: Float32Array | null = null;
     if (this.overridePose) {
       const p = this.overridePose;
-      jaw = p.jaw ?? jaw;
-      pucker = p.pucker ?? pucker;
-      wide = p.wide ?? wide;
-      smile = p.smile ?? smile;
-      brow = p.brow ?? brow;
+      if (p.plates) {
+        overrideWeights = new Float32Array(NP);
+        let s = 0;
+        for (const pk of Object.keys(p.plates) as MouthPlateKey[]) {
+          const idx = IDX_OF[pk];
+          const val = p.plates[pk] || 0;
+          if (idx !== undefined && val > 0) {
+            overrideWeights[idx] = val;
+            s += val;
+          }
+        }
+        if (s > 0) {
+          for (let k = 0; k < NP; k++) overrideWeights[k] /= s;
+        } else {
+          overrideWeights = null;
+        }
+      } else {
+        const oj = p.jaw ?? jaw;
+        const opk = p.pucker ?? pucker;
+        const ow = p.wide ?? wide;
+        const osm = p.smile ?? smile;
+        overrideWeights = weightsFromPose(oj, opk, ow, osm);
+        jaw = oj;
+        pucker = opk;
+        wide = ow;
+        smile = osm;
+      }
+      if (p.brow !== undefined) brow = p.brow;
+      if (typeof p.jaw === 'number') jaw = p.jaw;
     }
 
-    // Smooth parameters (spring-like exponential filter)
-    const k = this.mood === 'speaking' ? 0.42 : 0.12;
-    this.cur.jaw += (jaw - this.cur.jaw) * k;
-    this.cur.pucker += (pucker - this.cur.pucker) * (k * 0.85);
-    this.cur.wide += (wide - this.cur.wide) * (k * 0.85);
-    this.cur.smile += (smile - this.cur.smile) * 0.14;
-    this.cur.brow += (brow - this.cur.brow) * 0.12;
-    this.cur.tilt += (this.moodTarget.tilt - this.cur.tilt) * 0.06;
+    // ---- Mouth weights smoothing & cur.jaw sync ----
+    if (this.uUsePlates) {
+      if (overrideWeights) {
+        this.wTarget.set(overrideWeights);
+      } else if (!speakingActive) {
+        this.wTarget.fill(0);
+        if (this.mood === 'listening') {
+          const sm = clamp01(0.32 + 0.04 * Math.sin(nowSec * 0.8));
+          this.wTarget[IDX_OF.smile] = sm;
+          this.wTarget[I_REST] = 1 - sm;
+        } else if (this.mood === 'thinking') {
+          this.wTarget[IDX_OF.ih] = 0.14;
+          this.wTarget[I_REST] = 0.86;
+        } else {
+          const sm = clamp01(this.moodSmile * 0.85);
+          this.wTarget[IDX_OF.smile] = sm;
+          this.wTarget[I_REST] = 1 - sm;
+        }
+      }
 
-    // Nod impulses decay
+      const mbpIdx = IDX_OF.mbp;
+      const closingFast = this.wTarget[mbpIdx] > 0.6 && this.wTarget[mbpIdx] > this.wCur[mbpIdx] + 0.05;
+      const tau = overrideWeights ? 0.02 : closingFast ? 0.01 : speakingActive ? 0.011 : 0.06;
+      const aW = 1 - Math.exp(-dt / tau);
+      for (let k = 0; k < NP; k++) this.wCur[k] += (this.wTarget[k] - this.wCur[k]) * aW;
+
+      if (!overrideWeights) {
+        if (speakingActive) {
+          let jSum = 0;
+          let wSum = 0;
+          for (let k = 0; k < NP; k++) {
+            wSum += this.wCur[k];
+            jSum += this.wCur[k] * JAW_BY_PLATE[k];
+          }
+          jaw = wSum > 1e-5 ? jSum / wSum : 0;
+        } else {
+          jaw = this.mood === 'thinking' ? 0.06 : 0.0;
+        }
+      }
+      pucker = this.overridePose?.pucker ?? pucker;
+      wide = this.overridePose?.wide ?? wide;
+      smile = this.overridePose?.smile ?? smile;
+    }
+
+    const poseTau = speakingActive ? 0.028 : 0.12;
+    const aP = 1 - Math.exp(-dt / poseTau);
+    if (overrideWeights) {
+      let targetJ = jaw;
+      if (this.overridePose && typeof this.overridePose.jaw !== 'number') {
+        let jSum = 0;
+        for (let k = 0; k < NP; k++) jSum += overrideWeights[k] * JAW_BY_PLATE[k];
+        targetJ = jSum;
+      }
+      this.cur.jaw += (targetJ - this.cur.jaw) * (1 - Math.exp(-dt / 0.02));
+    } else if (this.uUsePlates) {
+      this.cur.jaw += (jaw - this.cur.jaw) * (speakingActive ? 0.7 : aP);
+    } else {
+      this.cur.jaw += (jaw - this.cur.jaw) * aP;
+    }
+    this.cur.pucker += (pucker - this.cur.pucker) * aP;
+    this.cur.wide += (wide - this.cur.wide) * aP;
+    this.cur.smile += (smile - this.cur.smile) * (1 - Math.exp(-dt / 0.1));
+    this.cur.brow += (brow - this.cur.brow) * (1 - Math.exp(-dt / 0.12));
+    this.cur.tilt += (moodTiltTarget - this.cur.tilt) * (1 - Math.exp(-dt / 0.4));
+
+    // Nod impulses + gentle speech nods
     let nod = 0;
-    this.nodImpulses = this.nodImpulses.filter((t0) => nowSec - t0 < 0.3);
+    this.nodImpulses = this.nodImpulses.filter((t0) => nowSec - t0 < 0.42);
     for (const t0 of this.nodImpulses) {
-      const dt = nowSec - t0;
-      if (dt >= 0) nod += Math.sin((dt / 0.3) * Math.PI) * 0.5;
+      const tds = nowSec - t0;
+      if (tds >= 0) nod += Math.sin((tds / 0.42) * Math.PI);
     }
-    this.cur.nod += (nod - this.cur.nod) * 0.2;
+    if (speakingActive) {
+      // Syllable beats from jaw motion add small conversational head nods
+      nod += this.cur.jaw * (0.55 + 0.45 * Math.sin(nowSec * 7.3)) * 0.35;
+    }
+    this.cur.nod += (nod - this.cur.nod) * (1 - Math.exp(-dt / 0.08));
 
     const [b0, b1] = this.sampleBlink(nowSec);
 
-    // Cover-fit crop inside image bounds, focusing slightly below eyes to frame hair + shoulders
+    // ---- Cover-fit crop with safe border margin so rigid head rotation never samples outside photo ----
     const imgW = g.width;
     const imgH = g.height;
     const canvasAspect = w / h;
     const imgAspect = imgW / imgH;
+    const maxVisW = imgW * 0.92;
+    const maxVisH = imgH * 0.935;
     let visW = imgW;
     let visH = imgH;
     if (canvasAspect > imgAspect) {
-      visW = imgW;
-      visH = imgW / canvasAspect;
+      visW = maxVisW;
+      visH = visW / canvasAspect;
     } else {
-      visH = imgH;
-      visW = imgH * canvasAspect;
+      visH = maxVisH;
+      visW = visH * canvasAspect;
     }
-    // Focus center between hair crown and collarbone
+    if (visW > maxVisW) {
+      visW = maxVisW;
+      visH = visW / canvasAspect;
+    }
+    if (visH > maxVisH) {
+      visH = maxVisH;
+      visW = visH * canvasAspect;
+    }
+    visW = Math.min(imgW, Math.max(2, visW));
+    visH = Math.min(imgH, Math.max(2, visH));
+
     const chinY = g.chinPx[1];
     const eyeAvgY = (g.eyes[0].cy + g.eyes[1].cy) / 2;
-    const desiredCenterY = eyeAvgY + (chinY - eyeAvgY) * 0.72 + hwM * 0.35;
-    const maxOffY = Math.max(0, imgH - visH);
-    let offY = Math.min(maxOffY, Math.max(0, desiredCenterY - visH / 2));
+    let desiredCenterY = eyeAvgY + (chinY - eyeAvgY) * 0.72 + hwM * 0.25;
     if (this.videoFraming) {
       const hairCrownY = Math.max(0, eyeAvgY - (chinY - eyeAvgY) * 1.12);
-      offY = Math.min(maxOffY, Math.max(0, hairCrownY - visH * 0.07));
+      desiredCenterY = hairCrownY + visH * 0.57;
     }
-    const offX = Math.max(0, (imgW - visW) / 2);
+    const maxOffX = Math.max(0, imgW - visW);
+    const maxOffY = Math.max(0, imgH - visH);
+    const mY = Math.min(42, maxOffY * 0.5);
+    const mX = Math.min(42, maxOffX * 0.5);
+    const offY = Math.min(Math.max(mY, maxOffY - mY), Math.max(mY, desiredCenterY - visH / 2));
+    const offX = Math.min(Math.max(mX, maxOffX - mX), Math.max(mX, (imgW - visW) / 2));
 
-    gl.useProgram(this.program);
+    // ---- Head motion transform T(p) = piv + shift + R(angle)*(p - piv) ----
+    const t = nowSec;
+    const swayAngle =
+      (0.022 * Math.sin(t * 0.43) + 0.012 * Math.sin(t * 1.07 + 1.3) + 0.005 * Math.sin(t * 2.31)) *
+      motionScale;
+    const tiltAngle = this.cur.tilt * 0.018 * motionScale;
+    const nodTiltAngle = (speakingActive ? Math.sin(t * 3.7) * 0.008 : 0) * motionScale;
+    const angle = swayAngle + tiltAngle + nodTiltAngle;
+    const shiftX =
+      (7.0 * Math.sin(t * 0.31) + 2.6 * Math.sin(t * 0.79 + 2.1)) * motionScale;
+    const shiftY =
+      ((4.2 * Math.sin(t * 0.85 + 0.4) + 1.8 * Math.sin(t * 1.9)) * motionScale +
+        this.cur.nod * 26 * motionScale) *
+      (this.videoFraming ? 0.8 : 1);
+
+    const isEmma = this.defaultGeomLike && this.hasClosed;
+    const pivX = isEmma ? 601 : g.mouth.mx;
+    const pivY = isEmma ? 960 : chinY + g.mouth.hwPx * 0.75;
+
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    // T_fwd(p) = (m00*x + m01*y + tx, m10*x + m11*y + ty)
+    const m00 = c;
+    const m01 = -s;
+    const m10 = s;
+    const m11 = c;
+    const tx = pivX + shiftX - (c * pivX + m01 * pivY);
+    const ty = pivY + shiftY - (s * pivX + c * pivY);
+    // Inverse: Q = invM * P0 + invT
+    const i00 = c;
+    const i01 = s;
+    const i10 = -s;
+    const i11 = c;
+    const itx = -(i00 * tx + i01 * ty);
+    const ity = -(i10 * tx + i11 * ty);
+
+    // ================= Draw base portrait =================
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(this.baseProg);
+
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texBase);
-    gl.uniform1i(this.uniforms.uBase, 0);
+    gl.uniform1i(this.bUniforms.uBase, 0);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.texClosed);
-    gl.uniform1i(this.uniforms.uClosed, 1);
+    gl.uniform1i(this.bUniforms.uClosed, 1);
 
-    gl.uniform1f(this.uniforms.uHasClosed, this.hasClosed ? 1 : 0);
-    gl.uniform2f(this.uniforms.uImgSize, imgW, imgH);
-    gl.uniform2f(this.uniforms.uVisSize, visW, visH);
-    gl.uniform2f(this.uniforms.uVisOff, offX, offY);
-    gl.uniform1f(this.uniforms.uTime, nowSec);
-    gl.uniform4f(
-      this.uniforms.uMouthA,
-      this.cur.jaw * cal.motion,
-      this.cur.pucker * Math.min(1.2, cal.motion),
-      this.cur.wide,
-      this.cur.smile,
-    );
-    gl.uniform4f(this.uniforms.uExpr, this.cur.brow, this.cur.nod, this.cur.tilt, 0);
-    gl.uniform2f(this.uniforms.uBlink, b0, b1);
+    const bu = this.bUniforms;
+    gl.uniform1f(bu.uHasClosed, this.hasClosed ? 1 : 0);
+    gl.uniform2f(bu.uImgSize, imgW, imgH);
+    gl.uniform2f(bu.uVisSize, visW, visH);
+    gl.uniform2f(bu.uVisOff, offX, offY);
+    gl.uniform2f(bu.uBlink, b0, b1);
 
-    gl.uniform2f(this.uniforms.uM0, mCx, mCy);
-    gl.uniform2f(this.uniforms.uMU, g.mouth.ux, g.mouth.uy);
-    gl.uniform2f(this.uniforms.uMV, g.mouth.vx, g.mouth.vy);
-    gl.uniform4f(
-      this.uniforms.uMMeta,
-      hwM,
-      g.mouth.cornerMidY * cal.scale,
-      g.mouth.upThickPx * cal.scale,
-      g.mouth.loThickPx * cal.scale,
-    );
-    gl.uniform2f(this.uniforms.uChin, g.chinPx[0], g.chinPx[1]);
+    gl.uniform4f(bu.uEye0, g.eyes[0].cx, g.eyes[0].cy + cal.eyeOffsetY, g.eyes[0].hwPx, g.eyes[0].angle);
+    gl.uniform2f(bu.uEye0Off, g.eyes[0].topOffPx, g.eyes[0].lashOffPx);
+    gl.uniform4f(bu.uEye1, g.eyes[1].cx, g.eyes[1].cy + cal.eyeOffsetY, g.eyes[1].hwPx, g.eyes[1].angle);
+    gl.uniform2f(bu.uEye1Off, g.eyes[1].topOffPx, g.eyes[1].lashOffPx);
+    gl.uniform2f(bu.uBrowL, g.browLeftPx[0], g.browLeftPx[1]);
+    gl.uniform2f(bu.uBrowR, g.browRightPx[0], g.browRightPx[1]);
+    gl.uniform1f(bu.uBrowHalfW, Math.max(20, hwM * 0.78));
+    gl.uniform1f(bu.uBrowLift, this.cur.brow * g.mouth.hwPx * 0.1 * Math.max(0, cal.motion));
 
-    gl.uniform4f(this.uniforms.uEye0, g.eyes[0].cx, g.eyes[0].cy + cal.eyeOffsetY, g.eyes[0].hwPx, g.eyes[0].angle);
-    gl.uniform2f(this.uniforms.uEye0Off, g.eyes[0].topOffPx, g.eyes[0].lashOffPx);
-    gl.uniform4f(this.uniforms.uEye1, g.eyes[1].cx, g.eyes[1].cy + cal.eyeOffsetY, g.eyes[1].hwPx, g.eyes[1].angle);
-    gl.uniform2f(this.uniforms.uEye1Off, g.eyes[1].topOffPx, g.eyes[1].lashOffPx);
-    gl.uniform2f(this.uniforms.uBrowL, g.browLeftPx[0], g.browLeftPx[1]);
-    gl.uniform2f(this.uniforms.uBrowR, g.browRightPx[0], g.browRightPx[1]);
+    gl.uniform4f(bu.uHeadInvM, i00, i01, i10, i11);
+    gl.uniform2f(bu.uHeadInvT, itx, ity);
 
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.disableVertexAttribArray(1);
+    gl.disableVertexAttribArray(2);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // ================= Draw multi-plate photo mouth =================
+    if (this.uUsePlates && this.mouthProg && this.texAtlas) {
+      // Normalize wCur over active plates (keep top weights > 0.004, cap at 5 strongest)
+      const all: { idx: number; w: number }[] = [];
+      for (let k = 0; k < NP; k++) {
+        if (this.wCur[k] > 0.004) all.push({ idx: k, w: this.wCur[k] });
+      }
+      all.sort((a, b) => b.w - a.w);
+      const act = all.slice(0, 5);
+
+      if (act.length > 0) {
+        let wSum = 0;
+        for (const item of act) wSum += item.w;
+        for (const item of act) item.w /= wSum;
+
+        for (let v = 0; v < MOUTH_VERT_COUNT; v++) {
+          let px = 0;
+          let py = 0;
+          for (const item of act) {
+            const pArr = PLATE_POS[item.idx];
+            px += item.w * pArr[v * 2];
+            py += item.w * pArr[v * 2 + 1];
+          }
+          this.posArr[v * 2] = px;
+          this.posArr[v * 2 + 1] = py;
+        }
+
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.useProgram(this.mouthProg);
+
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.texAtlas);
+        gl.uniform1i(this.mUniforms.uAtlas, 2);
+
+        const mu = this.mUniforms;
+        gl.uniform4f(mu.uHeadFwdM, m00, m01, m10, m11);
+        gl.uniform2f(mu.uHeadFwdT, tx, ty);
+        gl.uniform2f(mu.uVisSize, visW, visH);
+        gl.uniform2f(mu.uVisOff, offX, offY);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, this.posArr, gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.vertBuf);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.idxBuf);
+
+        let cumW = 0;
+        for (let j = 0; j < act.length; j++) {
+          const item = act[j];
+          cumW += item.w;
+          const alphaMul = j === 0 ? 1.0 : item.w / Math.max(1e-6, cumW);
+          gl.uniform1f(mu.uAlphaMul, alphaMul);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBufs[item.idx]);
+          gl.enableVertexAttribArray(1);
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
+
+          gl.drawElements(gl.TRIANGLES, MOUTH_INDICES.length, gl.UNSIGNED_SHORT, 0);
+        }
+        gl.disableVertexAttribArray(1);
+        gl.disableVertexAttribArray(2);
+        gl.disable(gl.BLEND);
+        gl.activeTexture(gl.TEXTURE0);
+      }
+    }
   }
 
   destroy() {
     this.destroyed = true;
     cancelAnimationFrame(this.rafId);
-    if (this.gl) {
-      if (this.texBase) this.gl.deleteTexture(this.texBase);
-      if (this.texClosed) this.gl.deleteTexture(this.texClosed);
-      if (this.program) this.gl.deleteProgram(this.program);
+    const gl = this.gl;
+    if (gl) {
+      if (this.texBase) gl.deleteTexture(this.texBase);
+      if (this.texClosed) gl.deleteTexture(this.texClosed);
+      if (this.texAtlas) gl.deleteTexture(this.texAtlas);
+      for (const b of this.uvBufs) gl.deleteBuffer(b);
+      if (this.quadBuf) gl.deleteBuffer(this.quadBuf);
+      if (this.posBuf) gl.deleteBuffer(this.posBuf);
+      if (this.vertBuf) gl.deleteBuffer(this.vertBuf);
+      if (this.idxBuf) gl.deleteBuffer(this.idxBuf);
+      if (this.baseProg) gl.deleteProgram(this.baseProg);
+      if (this.mouthProg) gl.deleteProgram(this.mouthProg);
     }
     this.gl = null;
   }

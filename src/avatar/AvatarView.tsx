@@ -93,9 +93,9 @@ export const AvatarView = React.forwardRef<AvatarViewHandle, Props>(function Ava
   return (
     <div className={className ? `avatar-canvas-wrap ${className}` : 'avatar-canvas-wrap'}>
       {!webglFailed ? (
-        <canvas ref={canvasRef} className="avatar-canvas" aria-label="Emma — бизнес-коуч" />
+        <canvas ref={canvasRef} className="avatar-canvas" aria-label="Emma — business English coach" />
       ) : (
-        <img src={baseUrl} alt="Emma — бизнес-коуч" className="avatar-fallback-img" />
+        <img src={baseUrl} alt="Emma — business English coach" className="avatar-fallback-img" />
       )}
     </div>
   );
