@@ -155,7 +155,7 @@ export function PracticeView({ settings, progress, setProgress, onStartSession, 
           </span>
           <span className="l-p-body">
             <span className="l-p-title">Unlimited talk</span>
-            <span className="l-p-desc">Practice unlimited conversation with Emma about anything you want.</span>
+            <span className="l-p-desc">Talk freely with Emma, change topics whenever you like, and practise without a session timer.</span>
           </span>
           <span className="l-p-chevron">
             <LM.ChevronRight size={20} />

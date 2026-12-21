@@ -60,6 +60,8 @@ export interface LiveRecognitionCallbacks {
   onFatalError?: (message: string, code: string) => void;
   lang?: string;
   maxSeconds?: number;
+  /** Keep browser speech recognition alive for an open-ended practice session. */
+  restartUntilStopped?: boolean;
 }
 
 export function startLiveRecognition(cb: LiveRecognitionCallbacks): {
@@ -156,7 +158,7 @@ export function startLiveRecognition(cb: LiveRecognitionCallbacks): {
 
   rec.onend = () => {
     if (finished) return;
-    if (!stoppedByUser && started && restarts < 4) {
+    if (!stoppedByUser && started && (cb.restartUntilStopped || restarts < 4)) {
       restarts++;
       setTimeout(() => {
         if (finished || stoppedByUser) return;
@@ -171,14 +173,17 @@ export function startLiveRecognition(cb: LiveRecognitionCallbacks): {
     finish(stoppedByUser ? 'stopped' : fatalCode || 'silence');
   };
 
-  maxTimer.id = setTimeout(() => {
-    stoppedByUser = true;
-    try {
-      rec.stop();
-    } catch {
-      finish('timeout');
-    }
-  }, (cb.maxSeconds ?? 90) * 1000);
+  const maxSeconds = cb.maxSeconds ?? 90;
+  if (maxSeconds > 0) {
+    maxTimer.id = setTimeout(() => {
+      stoppedByUser = true;
+      try {
+        rec.stop();
+      } catch {
+        finish('timeout');
+      }
+    }, maxSeconds * 1000);
+  }
 
   watchTimer.id = setTimeout(() => {
     if (!started && !finished) {

@@ -12,9 +12,11 @@ export interface MicCallbacks {
   settingsRef: RefObject<UserSettings>;
   onResult: (text: string, meta: { method: 'browser' | 'whisper'; audioUrl?: string }) => void;
   onStateChange?: (state: MicStatus) => void;
+  /** Open-ended Unlimited Talk: keep speech recognition running until the learner taps Stop. */
+  unlimited?: boolean;
 }
 
-export function useMicInput({ settingsRef, onResult, onStateChange }: MicCallbacks) {
+export function useMicInput({ settingsRef, onResult, onStateChange, unlimited = false }: MicCallbacks) {
   const [status, setStatus] = useState<MicStatus>('idle');
   const [kind, setKind] = useState<'browser' | 'whisper' | null>(null);
   const [interim, setInterim] = useState('');
@@ -135,7 +137,8 @@ export function useMicInput({ settingsRef, onResult, onStateChange }: MicCallbac
           onLevel: (lv) => {
             if (myId === attemptRef.current) setLevel(lv);
           },
-          maxSeconds: 60,
+          // In Unlimited Talk the learner controls the length of each recording.
+          maxSeconds: unlimited ? 0 : 60,
           onAutoStop: (res) => {
             void runWhisper(res, myId);
           },
@@ -156,7 +159,7 @@ export function useMicInput({ settingsRef, onResult, onStateChange }: MicCallbac
           : 'Could not open the microphone. Check permission and try again, or use the keyboard.');
       }
     },
-    [applyStatus, runWhisper],
+    [applyStatus, runWhisper, unlimited],
   );
 
   const stopWhisper = useCallback(async (myId: number) => {
@@ -214,7 +217,9 @@ export function useMicInput({ settingsRef, onResult, onStateChange }: MicCallbac
     let gotAny = false;
     let handledEnd = false;
     const handle = startLiveRecognition({
-      maxSeconds: 60,
+      // Unlimited Talk has no hard recording timer; other lesson types keep a concise turn cap.
+      maxSeconds: unlimited ? 0 : 60,
+      restartUntilStopped: unlimited,
       lang: 'en-US',
       onStart: () => {
         if (myId !== attemptRef.current) return;

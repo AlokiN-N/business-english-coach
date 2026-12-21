@@ -98,13 +98,16 @@ export class MicRecorder {
     rec.start(200);
 
     const maxSec = opts.maxSeconds ?? 90;
-    this.autoStopTimer = setTimeout(() => {
-      if (this.recorder && this.recorder.state === 'recording') {
-        this.stop()
-          .then((res) => opts.onAutoStop?.(res))
-          .catch(() => {});
-      }
-    }, maxSec * 1000);
+    // maxSeconds <= 0 means the user controls the recording duration.
+    if (maxSec > 0) {
+      this.autoStopTimer = setTimeout(() => {
+        if (this.recorder && this.recorder.state === 'recording') {
+          this.stop()
+            .then((res) => opts.onAutoStop?.(res))
+            .catch(() => {});
+        }
+      }, maxSec * 1000);
+    }
   }
 
   private cleanupMeter() {

@@ -78,6 +78,12 @@ const CL_OTHER_STARTERS = [
   'I think it depends on …',
 ];
 
+const UNLIMITED_TOPICS = [
+  'Anything you like', 'Work and career', 'Travel and culture', 'Food and cooking',
+  'Movies and books', 'Technology and AI', 'Health and hobbies', 'News and society',
+  'Friends and family', 'Goals and the future',
+];
+
 export function ConversationScreen({ config, settings, progress, setProgress, customData, avatarRef, speech, onClose, onOpenSettings }: Props) {
   const scenario: Scenario | undefined = useMemo(
     () => (config.mode === 'roleplay' ? SCENARIOS.find((s) => s.id === config.scenarioId) || SCENARIOS[0] : undefined),
@@ -112,6 +118,7 @@ export function ConversationScreen({ config, settings, progress, setProgress, cu
   const [articleModalOpen, setArticleModalOpen] = useState(false);
   const [toast, setToast] = useState('');
   const [nudge, setNudge] = useState('');
+  const [unlimitedTopic, setUnlimitedTopic] = useState('Anything you like');
 
   const onSpeak = useCallback(
     (text: string, onDone?: () => void) => {
@@ -167,6 +174,19 @@ export function ConversationScreen({ config, settings, progress, setProgress, cu
     setToast(msg);
     setTimeout(() => setToast(''), 2400);
   }, []);
+
+  const changeUnlimitedTopic = useCallback((nextTopic: string) => {
+    if (!nextTopic || nextTopic === unlimitedTopic) return;
+    setUnlimitedTopic(nextTopic);
+    if (nextTopic === 'Anything you like') {
+      showToast('Topic changed — take the conversation anywhere.');
+      return;
+    }
+    const prompt = `Let’s switch to ${nextTopic.toLowerCase()}. What’s your own experience with it?`;
+    setMessages((prev) => [...prev, { id: `e-topic-${Date.now()}`, role: 'emma', en: prompt }]);
+    setIsThinking(false);
+    speakEmma(prompt);
+  }, [unlimitedTopic, speakEmma, showToast]);
 
   const savePhrase = useCallback(
     (en: string, note?: string) => {
@@ -273,7 +293,7 @@ export function ConversationScreen({ config, settings, progress, setProgress, cu
             scenarioContext: scCopy?.context,
             articleTitle: article?.headline,
             articleBody: article ? ARTICLE_BODY_FOR_AI(article) : undefined,
-            topicTitle: topic.title,
+            topicTitle: config.mode === 'unlimited' ? unlimitedTopic : topic.title,
             signal: ctrl.signal,
           });
           clearTimeout(timeoutId);
@@ -335,7 +355,7 @@ export function ConversationScreen({ config, settings, progress, setProgress, cu
       processingRef.current = false;
       speakEmma(replyEn);
     },
-    [messages, scenario, scCopy, article, topic, stopSpeech, setProgress, speakEmma, config.mode],
+    [messages, scenario, scCopy, article, topic, stopSpeech, setProgress, speakEmma, config.mode, unlimitedTopic],
   );
 
   const submitRef = useRef(submitUserText);
@@ -343,6 +363,7 @@ export function ConversationScreen({ config, settings, progress, setProgress, cu
 
   const mic = useMicInput({
     settingsRef,
+    unlimited: config.mode === 'unlimited',
     onResult: (text, meta) => {
       void submitRef.current(text, { recorded: true, method: meta.method });
     },
@@ -470,6 +491,20 @@ export function ConversationScreen({ config, settings, progress, setProgress, cu
         <div className="l-video-mode-pill" data-testid="convo-mode-pill">
           {sessionTitle}
         </div>
+
+        {config.mode === 'unlimited' && (
+          <label className="l-unlimited-topic-control" data-testid="unlimited-topic-control">
+            <span>Talk about</span>
+            <select
+              value={unlimitedTopic}
+              onChange={(e) => changeUnlimitedTopic(e.target.value)}
+              aria-label="Change conversation topic"
+              data-testid="unlimited-topic-select"
+            >
+              {UNLIMITED_TOPICS.map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </label>
+        )}
 
         {/* Top-right round buttons — like Loora */}
         <div className="l-video-controls">
