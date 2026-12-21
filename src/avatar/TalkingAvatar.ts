@@ -880,11 +880,16 @@ export class TalkingAvatar {
       this.moodSmile = 0.34 + Math.sin(nowSec * 0.9) * 0.05;
       this.moodBrow = 0.12 + Math.max(0, Math.sin(nowSec * 0.43)) * 0.12;
       moodTiltTarget = 0.8 + Math.sin(nowSec * 0.35) * 0.6;
+    } else if (this.mood === 'speaking') {
+      // Keep the face engaged while speaking instead of freezing the idle expression.
+      this.moodSmile = 0.13 + Math.sin(nowSec * 1.15 + 0.4) * 0.035;
+      this.moodBrow = 0.06 + Math.sin(nowSec * 1.7 + 0.8) * 0.025;
+      moodTiltTarget = Math.sin(nowSec * 0.62 + 0.3) * 0.24;
     } else if (this.mood === 'thinking') {
       this.moodSmile = 0.04;
       this.moodBrow = -0.08 + Math.sin(nowSec * 1.1) * 0.05;
       moodTiltTarget = 0.9 + Math.sin(nowSec * 0.7) * 0.3;
-    } else if (this.mood !== 'speaking') {
+    } else {
       this.moodSmile = 0.18 + Math.sin(nowSec * 0.6) * 0.04;
       this.moodBrow = 0.06 + Math.sin(nowSec * 0.53) * 0.04;
       moodTiltTarget = Math.sin(nowSec * 0.27) * 0.35;
@@ -1051,8 +1056,12 @@ export class TalkingAvatar {
       if (tds >= 0) nod += Math.sin((tds / 0.42) * Math.PI);
     }
     if (speakingActive) {
-      // Syllable beats from jaw motion add small conversational head nods
+      // Syllable beats + occasional emphasis nods give the portrait a conversational cadence.
       nod += this.cur.jaw * (0.55 + 0.45 * Math.sin(nowSec * 7.3)) * 0.35;
+      nod += Math.max(0, Math.sin(nowSec * 2.35 + 0.7)) * 0.045;
+    } else if (this.mood === 'listening') {
+      // Tiny attentive acknowledgements, deliberately much smaller than a speaking nod.
+      nod += Math.max(0, Math.sin(nowSec * 0.95 + 1.4)) * 0.025;
     }
     this.cur.nod += (nod - this.cur.nod) * (1 - Math.exp(-dt / 0.08));
 
@@ -1108,9 +1117,11 @@ export class TalkingAvatar {
     const nodTiltAngle = (speakingActive ? Math.sin(t * 3.7) * 0.008 : 0) * motionScale;
     const angle = swayAngle + tiltAngle + nodTiltAngle;
     const shiftX =
-      (7.0 * Math.sin(t * 0.31) + 2.6 * Math.sin(t * 0.79 + 2.1)) * motionScale;
+      (7.0 * Math.sin(t * 0.31) + 2.6 * Math.sin(t * 0.79 + 2.1) +
+        (speakingActive ? 1.6 * Math.sin(t * 0.58 + 0.5) : 0)) * motionScale;
+    const breathing = 1.35 * Math.sin(t * 0.72 + 0.6) + 0.35 * Math.sin(t * 1.43);
     const shiftY =
-      ((4.2 * Math.sin(t * 0.85 + 0.4) + 1.8 * Math.sin(t * 1.9)) * motionScale +
+      ((4.2 * Math.sin(t * 0.85 + 0.4) + 1.8 * Math.sin(t * 1.9) + breathing) * motionScale +
         this.cur.nod * 26 * motionScale) *
       (this.videoFraming ? 0.8 : 1);
 
@@ -1118,20 +1129,24 @@ export class TalkingAvatar {
     const pivX = isEmma ? 601 : g.mouth.mx;
     const pivY = isEmma ? 960 : chinY + g.mouth.hwPx * 0.75;
 
-    const c = Math.cos(angle);
-    const s = Math.sin(angle);
+    // A barely perceptible breathing scale adds life to the shoulders/upper body without
+    // moving the face independently of the photo-based mouth and eye layers.
+    const breathScale = 1 + 0.0018 * Math.sin(t * 0.72 + 0.6) * motionScale;
+    const c = Math.cos(angle) * breathScale;
+    const s = Math.sin(angle) * breathScale;
     // T_fwd(p) = (m00*x + m01*y + tx, m10*x + m11*y + ty)
     const m00 = c;
     const m01 = -s;
     const m10 = s;
     const m11 = c;
-    const tx = pivX + shiftX - (c * pivX + m01 * pivY);
-    const ty = pivY + shiftY - (s * pivX + c * pivY);
-    // Inverse: Q = invM * P0 + invT
-    const i00 = c;
-    const i01 = s;
-    const i10 = -s;
-    const i11 = c;
+    const tx = pivX + shiftX - (m00 * pivX + m01 * pivY);
+    const ty = pivY + shiftY - (m10 * pivX + m11 * pivY);
+    // Inverse: Q = invM * P0 + invT (include the tiny breathing scale).
+    const det = Math.max(1e-6, m00 * m11 - m01 * m10);
+    const i00 = m11 / det;
+    const i01 = -m01 / det;
+    const i10 = -m10 / det;
+    const i11 = m00 / det;
     const itx = -(i00 * tx + i01 * ty);
     const ity = -(i10 * tx + i11 * ty);
 

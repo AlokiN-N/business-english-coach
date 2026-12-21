@@ -138,15 +138,16 @@ export function estimateSpeechSeconds(text: string, rate = 1): number {
 
 export function speakSystem(text: string, opts: SpeakOptions = {}): { cancel: () => void } {
   const token = ++activeSpeakToken;
-  const chunks = splitIntoChunks(text);
+  // Keep conversational replies in fewer, fuller utterances; short utterances sound clipped and robotic.
+  const chunks = splitIntoChunks(text, 460);
   if (!isTtsSupported() || chunks.length === 0) {
     opts.onError?.('Синтез речи в этом браузере недоступен.');
     return { cancel: () => {} };
   }
 
-  const voice = resolveEnglishVoice(opts.voiceURI);
+  let voice = resolveEnglishVoice(opts.voiceURI);
   const rate = opts.rate ?? 1;
-  const pitch = opts.pitch ?? 1.02;
+  const pitch = opts.pitch ?? 1;
   const synth = window.speechSynthesis;
   synth.cancel();
 
@@ -201,7 +202,8 @@ export function speakSystem(text: string, opts: SpeakOptions = {}): { cancel: ()
       }
       opts.onBoundary?.(baseOffset + chunkText.length, 1);
       index++;
-      setTimeout(speakNext, 60);
+      // Leave a small human-like breath between rare long-text chunks, not a hard 60 ms splice.
+      setTimeout(speakNext, /[.!?…]\s*$/.test(chunkText) ? 135 : 45);
     };
 
     u.onstart = () => {
@@ -244,7 +246,17 @@ export function speakSystem(text: string, opts: SpeakOptions = {}): { cancel: ()
     }
   }, 9000);
 
-  setTimeout(speakNext, 20);
+  // Some browsers return an empty voice list on first page load. Wait for the native voices
+  // instead of silently speaking with a low-quality default voice for Emma's first reply.
+  if (getVoicesNow().length > 0) {
+    setTimeout(speakNext, 20);
+  } else {
+    void loadVoices(1800).then(() => {
+      if (cancelled || token !== activeSpeakToken) return;
+      voice = resolveEnglishVoice(opts.voiceURI);
+      speakNext();
+    });
+  }
 
   return {
     cancel: () => {
