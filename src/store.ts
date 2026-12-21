@@ -46,6 +46,8 @@ export function defaultProgress(): UserProgress {
     unlockedBadges: [],
     skillStats: {},
     completedScenarios: [],
+    mistakes: [],
+    savedTakeaways: [],
   };
 }
 
@@ -90,6 +92,8 @@ export function loadProgress(): UserProgress {
       dailyMinutes: parsed.dailyMinutes || base.dailyMinutes,
       skillStats: parsed.skillStats || {},
       completedScenarios: parsed.completedScenarios || [],
+      mistakes: Array.isArray(parsed.mistakes) ? parsed.mistakes : [],
+      savedTakeaways: Array.isArray(parsed.savedTakeaways) ? parsed.savedTakeaways : [],
     };
   } catch {
     return defaultProgress();

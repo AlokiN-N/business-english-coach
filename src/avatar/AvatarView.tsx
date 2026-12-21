@@ -9,6 +9,7 @@ export interface AvatarViewHandle {
   onSynthBoundary: (charIndex: number, charLength?: number) => void;
   stopSpeech: () => void;
   setMood: (mood: AvatarMood) => void;
+  setVideoFraming: (v: boolean) => void;
   setCustomAvatar: (blob: Blob | HTMLImageElement, geometry: FaceGeometry) => Promise<void>;
   setDefaultAvatar: () => Promise<void>;
   setCalibration: (cal: MouthCalibration) => void;
@@ -73,6 +74,7 @@ export const AvatarView = React.forwardRef<AvatarViewHandle, Props>(function Ava
       onSynthBoundary: (ci, cl) => instanceRef.current?.onSynthBoundary(ci, cl),
       stopSpeech: () => instanceRef.current?.stopSpeech(),
       setMood: (m) => instanceRef.current?.setMood(m),
+      setVideoFraming: (v) => instanceRef.current?.setVideoFraming(v),
       setCustomAvatar: async (blob, geo) => {
         await instanceRef.current?.setCustomAvatar(blob, geo);
       },

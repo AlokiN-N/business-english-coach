@@ -433,6 +433,12 @@ export class TalkingAvatar {
     this.cal = { ...cal };
   }
 
+  private videoFraming = false;
+
+  setVideoFraming(v: boolean) {
+    this.videoFraming = v;
+  }
+
   setMood(mood: AvatarMood) {
     this.mood = mood;
   }
@@ -666,7 +672,11 @@ export class TalkingAvatar {
     const eyeAvgY = (g.eyes[0].cy + g.eyes[1].cy) / 2;
     const desiredCenterY = eyeAvgY + (chinY - eyeAvgY) * 0.72 + hwM * 0.35;
     const maxOffY = Math.max(0, imgH - visH);
-    const offY = Math.min(maxOffY, Math.max(0, desiredCenterY - visH / 2));
+    let offY = Math.min(maxOffY, Math.max(0, desiredCenterY - visH / 2));
+    if (this.videoFraming) {
+      const hairCrownY = Math.max(0, eyeAvgY - (chinY - eyeAvgY) * 1.12);
+      offY = Math.min(maxOffY, Math.max(0, hairCrownY - visH * 0.07));
+    }
     const offX = Math.max(0, (imgW - visW) / 2);
 
     gl.useProgram(this.program);

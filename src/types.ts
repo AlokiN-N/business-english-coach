@@ -115,6 +115,23 @@ export interface PhrasebookItem {
   id: string;
   en: string;
   ru: string;
+  noteEn?: string;
+  source?: string;
+  addedAt: number;
+}
+
+export interface MistakeRecord {
+  id: string;
+  original: string;
+  better: string;
+  reason: string;
+  at: number;
+}
+
+export interface TakeawayRecord {
+  id: string;
+  en: string;
+  note: string;
   source?: string;
   addedAt: number;
 }
@@ -146,6 +163,8 @@ export interface UserProgress {
   unlockedBadges: string[];
   skillStats?: Record<string, { sum: number; count: number }>;
   completedScenarios?: string[];
+  mistakes?: MistakeRecord[];
+  savedTakeaways?: TakeawayRecord[];
 }
 
 export type MicEngineMode = 'auto' | 'whisper' | 'keyboard';
@@ -175,6 +194,7 @@ export interface GrammarIssue {
   original: string;
   suggestion: string;
   reasonRu: string;
+  reasonEn?: string;
 }
 
 export interface AnswerEvaluation {

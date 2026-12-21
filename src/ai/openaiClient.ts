@@ -32,7 +32,7 @@ export function hasOpenAIKey(): boolean {
 
 async function openaiFetch(path: string, body?: unknown, isForm = false, signal?: AbortSignal): Promise<Response> {
   const key = getOpenAIKey(true);
-  if (!key) throw new Error('OpenAI ключ не указан. Добавьте его в Настройках — необязательно, без него работает весь основной режим.');
+  if (!key) throw new Error('No OpenAI API key found. Add one in Settings — optional: Emma works without it too.');
   const headers: Record<string, string> = { Authorization: `Bearer ${key}` };
   if (body && !isForm) headers['Content-Type'] = 'application/json';
   const res = await fetch(`https://api.openai.com${path}`, {
@@ -42,7 +42,7 @@ async function openaiFetch(path: string, body?: unknown, isForm = false, signal?
     signal,
   });
   if (!res.ok) {
-    let msg = `Ошибка OpenAI (${res.status})`;
+    let msg = `OpenAI error (${res.status})`;
     try {
       const data = await res.json();
       if (data?.error?.message) msg = data.error.message;
@@ -158,4 +158,134 @@ export async function transcribeOpenAIBlob(audioBlob: Blob): Promise<string> {
   const res = await openaiFetch('/v1/audio/transcriptions', fd, true);
   const data = await res.json();
   return (data.text || '').trim();
+}
+
+
+export interface CoachTurnOptions {
+  mode: 'classic' | 'roleplay' | 'article' | 'unlimited';
+  userText: string;
+  history: { role: 'assistant' | 'user'; content: string }[];
+  settings: UserSettings;
+  scenarioTitle?: string;
+  scenarioRoleEmma?: string;
+  scenarioRoleUser?: string;
+  scenarioContext?: string;
+  articleTitle?: string;
+  articleBody?: string;
+  topicTitle?: string;
+  signal?: AbortSignal;
+}
+
+export interface CoachTurnResult {
+  reply: string;
+  better: string;
+  notes: string[];
+}
+
+function buildCoachSystemPrompt(opts: CoachTurnOptions): string {
+  const base = [
+    `You are Emma, a warm, encouraging and smart Business English speaking coach (and friendly conversation partner).`,
+    `Your learner is practicing spoken English. Your spoken reply is read aloud by text-to-speech.`,
+    `Rules for "reply":`,
+    `- Write ONLY natural spoken English (2–3 sentences, about 30–55 words total). No Russian, no emojis, no markdown.`,
+    `- React genuinely and specifically to what the learner just said (mention their ideas, numbers or examples).`,
+    `- Ask ONE natural follow-up question to keep the conversation going. If the learner asked you a question, answer it first.`,
+    `Rules for language feedback ("better" and "notes"):`,
+    `- Check the learner's latest message for grammar mistakes, awkward word choices or overly blunt/rude phrasing in a business context.`,
+    `- If there are real mistakes or clear ways to make the phrasing more natural/professional, set "better" to a corrected, natural English version of THE LEARNER'S message (keep their meaning and length similar, do not write your own reply here).`,
+    `- Also give 1–2 short, clear English explanations in "notes" (e.g., 'After "didn\'t", use the base form of the verb.' or 'Use "discuss" without "about".'). Do not explain in Russian.`,
+    `- If the learner's message is already correct and natural, set "better" to "" and "notes" to [].`,
+    `Respond with valid JSON only in this exact shape: {"reply": string, "better": string, "notes": string[]}`,
+  ];
+  const modeLines: string[] = [];
+  if (opts.mode === 'roleplay') {
+    modeLines.push(
+      `You are role-playing a business scene: "${opts.scenarioTitle || 'Business role-play'}".`,
+      `Your character in the role-play: ${opts.scenarioRoleEmma || 'Business partner'}. Learner's character: ${opts.scenarioRoleUser || 'Professional'}.`,
+      `Situation: ${opts.scenarioContext || ''}`,
+      `Stay fully in character for "reply" (be realistic — push back, ask tough questions, negotiate or react like a real colleague/client, still polite and constructive).`,
+    );
+  } else if (opts.mode === 'article') {
+    modeLines.push(
+      `You are discussing an article together after reading it ("Read and talk").`,
+      `Article title: "${opts.articleTitle || ''}"`,
+      `Article text: ${opts.articleBody || ''}`,
+      `Discuss the article's ideas with the learner: ask for their opinion, connect it to real business practice, and reference specific points from the article and from what the learner said.`,
+    );
+  } else if (opts.mode === 'classic') {
+    modeLines.push(
+      `This is a Classic lesson: a guided personal-teacher conversation with Emma about today's theme: "${opts.topicTitle || 'Work and business life'}".`,
+      `Be curious about the learner's work, experience, opinions and goals related to this theme, and gently expand their vocabulary through natural replies.`,
+    );
+  } else {
+    modeLines.push(
+      `This is Unlimited talk: open, no-limits conversation on any topic the learner wants — business or everyday life.`,
+      `If they change topics to travel, food, hobbies, movies or anything else, happily follow along naturally while keeping language clear (level B1–B2).`,
+    );
+  }
+  return [...base, '', ...modeLines].join('\n');
+}
+
+function extractCoachJson(content: string): CoachTurnResult {
+  const fallback: CoachTurnResult = { reply: content.trim(), better: '', notes: [] };
+  const tryParse = (raw: string): CoachTurnResult | null => {
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj.reply === 'string' && obj.reply.trim()) {
+        return {
+          reply: obj.reply.trim(),
+          better: typeof obj.better === 'string' ? obj.better.trim() : '',
+          notes: Array.isArray(obj.notes) ? obj.notes.map((n: unknown) => String(n)).filter(Boolean).slice(0, 3) : [],
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+  return tryParse(content) || tryParse(content.replace(/```json|```/gi, '')) || (() => {
+    const m = /\{[\s\S]*\}/.exec(content);
+    return (m && tryParse(m[0])) || fallback;
+  })();
+}
+
+export async function generateCoachTurn(opts: CoachTurnOptions): Promise<CoachTurnResult> {
+  const sys = buildCoachSystemPrompt(opts);
+  const messages: { role: string; content: string }[] = [{ role: 'system', content: sys }];
+  for (const h of opts.history.slice(-10)) {
+    messages.push({ role: h.role, content: h.content });
+  }
+  messages.push({ role: 'user', content: opts.userText });
+
+  const body: Record<string, unknown> = {
+    model: opts.settings.openaiModel || 'gpt-6-luna',
+    messages,
+    temperature: 0.75,
+    max_tokens: 450,
+    response_format: { type: 'json_object' },
+  };
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await openaiFetch('/v1/chat/completions', body, false, opts.signal);
+      const data = await res.json();
+      const content: string = data?.choices?.[0]?.message?.content || '';
+      if (!content.trim()) throw new Error('Empty reply from OpenAI');
+      return extractCoachJson(content);
+    } catch (err: unknown) {
+      const msg = ((err as Error)?.message || '').toLowerCase();
+      let changed = false;
+      if (/max_tokens|unsupported_parameter/.test(msg) && 'max_tokens' in body) {
+        delete body.max_tokens;
+        body.max_completion_tokens = 600;
+        changed = true;
+      }
+      if (/response_format|json_object/.test(msg) && 'response_format' in body) {
+        delete body.response_format;
+        changed = true;
+      }
+      if (!changed || attempt === 3) throw err;
+    }
+  }
+  throw new Error('Could not get a reply from OpenAI');
 }

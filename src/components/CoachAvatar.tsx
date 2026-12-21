@@ -10,10 +10,11 @@ interface Props {
   customData: CustomAvatarData | null;
   mood?: AvatarMood;
   className?: string;
+  videoFraming?: boolean;
 }
 
 export const CoachAvatar = React.forwardRef<AvatarViewHandle, Props>(function CoachAvatar(
-  { settings, customData, mood = 'idle', className },
+  { settings, customData, mood = 'idle', className, videoFraming = false },
   ref,
 ) {
   const innerRef = useRef<AvatarViewHandle | null>(null);
@@ -27,6 +28,7 @@ export const CoachAvatar = React.forwardRef<AvatarViewHandle, Props>(function Co
       onSynthBoundary: (ci, cl) => innerRef.current?.onSynthBoundary(ci, cl),
       stopSpeech: () => innerRef.current?.stopSpeech(),
       setMood: (m) => innerRef.current?.setMood(m),
+      setVideoFraming: (v) => innerRef.current?.setVideoFraming(v),
       setCustomAvatar: (b, g) => innerRef.current?.setCustomAvatar(b, g) ?? Promise.resolve(),
       setDefaultAvatar: () => innerRef.current?.setDefaultAvatar() ?? Promise.resolve(),
       setCalibration: (c) => innerRef.current?.setCalibration(c),
@@ -40,6 +42,10 @@ export const CoachAvatar = React.forwardRef<AvatarViewHandle, Props>(function Co
   useEffect(() => {
     innerRef.current?.setCalibration(settings.calibration);
   }, [settings.calibration]);
+
+  useEffect(() => {
+    innerRef.current?.setVideoFraming(videoFraming);
+  }, [videoFraming, ready]);
 
   useEffect(() => {
     if (!ready || !innerRef.current) return;
