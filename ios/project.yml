@@ -1,0 +1,23 @@
+name: EmmaCoach
+options:
+  bundleIdPrefix: ai.arena.emmacoach
+  deploymentTarget:
+    iOS: "16.4"
+targets:
+  EmmaCoach:
+    type: application
+    platform: iOS
+    sources:
+      - path: EmmaCoach
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.arena.emmacoach
+        PRODUCT_NAME: Emma English Coach
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Emma English
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Emma uses your microphone for English speaking practice."
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
