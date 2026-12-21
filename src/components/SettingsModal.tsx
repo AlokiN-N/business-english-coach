@@ -56,8 +56,20 @@ export function SettingsModal({ open, onClose, settings, onChange, customData, o
       previewSpeech.stop();
       return;
     }
-    loadVoices(2000).then((v) => setVoices(getEnglishVoices(v)));
+    let active = true;
+    const refreshVoices = () => {
+      void loadVoices(2500).then((v) => {
+        if (active) setVoices(getEnglishVoices(v));
+      }).catch(() => {});
+    };
+    refreshVoices();
+    const synth = window.speechSynthesis;
+    synth?.addEventListener('voiceschanged', refreshVoices);
     setKeySaved(hasOpenAIKey());
+    return () => {
+      active = false;
+      synth?.removeEventListener('voiceschanged', refreshVoices);
+    };
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const showPreview = subTab === 'voice' || subTab === 'avatar';
@@ -136,6 +148,7 @@ export function SettingsModal({ open, onClose, settings, onChange, customData, o
               </option>
             ))}
           </select>
+          {voices.length === 0 && <p className="muted-sm">Голоса устройства пока не обнаружены. Проверьте, что английский голос установлен, затем закройте и снова откройте настройки.</p>}
           <p className="muted-sm">
             Начальные фразы всех 10 ситуаций и эталонные ответы озвучены готовой студийной записью. Живые ответы, которые Эмма придумывает специально для вас, читаются голосом вашего устройства.
           </p>

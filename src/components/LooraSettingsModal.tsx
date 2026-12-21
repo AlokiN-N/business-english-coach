@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import type { UserProgress, UserSettings } from '../types';
 import { defaultProgress } from '../store';
 import { loadVoices, getEnglishVoices } from '../speech/tts';
-import { getOpenAIKey, setOpenAIKey, hasOpenAIKey } from '../ai/openaiClient';
+import { getOpenAIKey, setOpenAIKey, hasOpenAIKey, generateCoachTurn } from '../ai/openaiClient';
 import { LM } from './LooraIcons';
 
 interface Props {
@@ -19,10 +19,23 @@ export function LooraSettingsModal({ settings, setSettings, progress, setProgres
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => getEnglishVoices());
   const [keyInput, setKeyInput] = useState(() => getOpenAIKey());
   const [keyStatus, setKeyStatus] = useState(() => (hasOpenAIKey() ? 'An OpenAI key is saved on this browser.' : ''));
+  const [testingAI, setTestingAI] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
-    loadVoices(1500).then((v) => setVoices(getEnglishVoices(v))).catch(() => {});
+    let active = true;
+    const refresh = () => {
+      void loadVoices(2500).then((v) => {
+        if (active) setVoices(getEnglishVoices(v));
+      }).catch(() => {});
+    };
+    refresh();
+    const synth = window.speechSynthesis;
+    synth?.addEventListener('voiceschanged', refresh);
+    return () => {
+      active = false;
+      synth?.removeEventListener('voiceschanged', refresh);
+    };
   }, []);
 
   useEffect(() => {
@@ -38,7 +51,40 @@ export function LooraSettingsModal({ settings, setSettings, progress, setProgres
   const saveKey = () => {
     const trimmed = keyInput.trim();
     setOpenAIKey(trimmed, settings.persistKeys);
-    setKeyStatus(trimmed ? 'Saved! Turn on AI conversation below to chat freely with gpt-6-luna.' : 'Key removed. Emma now works 100% offline.');
+    if (trimmed) {
+      patch({ openaiChatEnabled: true, openaiModel: settings.openaiModel || 'gpt-6-luna' });
+      setKeyStatus('Key saved on this device. Test the connection below; AI replies may incur API charges.');
+    } else {
+      patch({ openaiChatEnabled: false });
+      setKeyStatus('Key removed. Emma will use built-in replies.');
+    }
+  };
+
+  const testAIConnection = async () => {
+    const key = keyInput.trim() || getOpenAIKey(true);
+    if (!key) {
+      setKeyStatus('Paste an OpenAI API key first, then choose Save key.');
+      return;
+    }
+    setOpenAIKey(key, settings.persistKeys);
+    patch({ openaiChatEnabled: true });
+    setTestingAI(true);
+    setKeyStatus('Testing a short live AI conversation…');
+    try {
+      const result = await generateCoachTurn({
+        mode: 'unlimited',
+        userText: 'I would like to talk about my plans for this week.',
+        history: [],
+        settings: { ...settings, openaiChatEnabled: true, openaiModel: settings.openaiModel || 'gpt-6-luna' },
+        topicTitle: 'everyday conversation',
+      });
+      setKeyStatus(`Connected to ${settings.openaiModel || 'gpt-6-luna'}. Sample: “${result.reply.slice(0, 115)}${result.reply.length > 115 ? '…' : ''}”`);
+    } catch (err) {
+      const detail = (err as Error)?.message || 'Unknown API error';
+      setKeyStatus(`AI connection failed: ${detail}`);
+    } finally {
+      setTestingAI(false);
+    }
   };
 
   const micMode = settings.micMode || 'auto';
@@ -112,6 +158,7 @@ export function LooraSettingsModal({ settings, setSettings, progress, setProgres
             <div className="l-settings-label">Voice</div>
             <select
               className="l-select-input full"
+              disabled={voices.length === 0}
               value={settings.preferredVoiceURI}
               onChange={(e) => patch({ preferredVoiceURI: e.target.value })}
               aria-label="Choose Emma's voice"
@@ -126,6 +173,7 @@ export function LooraSettingsModal({ settings, setSettings, progress, setProgres
                   </option>
                 ))}
             </select>
+            {voices.length === 0 && <p className="l-settings-hint">No device English voices detected yet. Check that voices are installed, then close and reopen Settings.</p>}
             <div style={{ marginTop: 12 }}>
               <button
                 type="button"
@@ -138,26 +186,26 @@ export function LooraSettingsModal({ settings, setSettings, progress, setProgres
             </div>
           </div>
 
-          <div className="l-settings-sec-title">AI conversation (optional)</div>
+          <div className="l-settings-sec-title">Live AI conversation</div>
           <div className="l-settings-card">
             <p className="l-settings-hint" style={{ marginTop: 0 }}>
-              By default Emma talks to you with her built-in Business English scripts — <b>free, private and 100% offline, no key needed</b>.
+              Unlimited Talk uses a live OpenAI model when a valid API key is connected. Without a key, the app falls back to its limited built-in reply scripts.
             </p>
             <p className="l-settings-hint">
-              Want open-ended free chat? Add your own OpenAI API key to unlock <b>gpt-6-luna</b> replies and optional cloud voice.
+              API requests go directly from this device to OpenAI. Usage is billed by OpenAI to your account; create a key with a spending limit and never share it publicly.
             </p>
 
             <div className="l-toggle-row">
               <div>
-                <div className="l-settings-label">Free AI chat on gpt-6-luna</div>
-                <div className="l-settings-hint inline">Uses your key at api.openai.com</div>
+                <div className="l-settings-label">Use live AI for conversation</div>
+                <div className="l-settings-hint inline">Model: {settings.openaiModel || 'gpt-6-luna'}</div>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={!!settings.openaiChatEnabled}
                 className={`l-switch${settings.openaiChatEnabled ? ' on' : ''}`}
-                onClick={() => patch({ openaiChatEnabled: !settings.openaiChatEnabled, openaiModel: 'gpt-6-luna' })}
+                onClick={() => patch({ openaiChatEnabled: !settings.openaiChatEnabled, openaiModel: settings.openaiModel || 'gpt-6-luna' })}
                 data-testid="toggle-openai-chat"
               >
                 <span className="l-switch-thumb" />
@@ -192,6 +240,9 @@ export function LooraSettingsModal({ settings, setSettings, progress, setProgres
             <div className="l-fb-btn-row">
               <button type="button" className="l-btn-blue-primary flex1" onClick={saveKey} data-testid="save-openai-key">
                 Save key
+              </button>
+              <button type="button" className="l-btn-outline" onClick={() => void testAIConnection()} disabled={testingAI}>
+                {testingAI ? 'Testing…' : 'Test AI'}
               </button>
               {getOpenAIKey() && (
                 <button
